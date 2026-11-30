@@ -51,29 +51,32 @@
     });
   }
 
-  // ---------- login ----------
+  // ---------- login & active nav ----------
   let buySellOn = true, activeUpis = [];
+  function setActiveNav(sec) {
+    document.querySelectorAll('.ntab[data-sec]').forEach(b => b.classList.toggle('on', b.dataset.sec === sec));
+    document.querySelectorAll('.md-btn[data-dock]').forEach(b => b.classList.toggle('on', b.dataset.dock === sec));
+  }
   function paintTradeBtn(on) {
     buySellOn = !!on;
-    const b = $('#nTrade'); if (!b) return;
-    b.textContent = 'Buy & Sell: ' + (buySellOn ? 'ON' : 'OFF');
-    b.className = 'btn ' + (buySellOn ? '' : 'danger');
+    const b = $('#nTrade'), txt = $('#nTradeTxt');
+    if (!b) return;
+    if (txt) txt.textContent = 'Buy & Sell: ' + (buySellOn ? 'ON' : 'OFF');
+    else b.textContent = 'Buy & Sell: ' + (buySellOn ? 'ON' : 'OFF');
+    b.classList.toggle('off', !buySellOn);
   }
   async function loadSettings() {
     try {
       const s = await api('/settings');
       paintTradeBtn(s.buySellEnabled);
       if (Array.isArray(s.upis)) activeUpis = s.upis;
-      const np = $('#nPending'), nc = $('#nCashQr'), nw = $('#nPayouts');
-      if (np) np.textContent = s.pendingCount ? `Pending (${s.pendingCount})` : 'Pending';
-      if (nw) {
-        nw.textContent = s.withdrawPendingCount ? `Payouts (${s.withdrawPendingCount})` : 'Payouts';
-        nw.className = 'btn ' + (s.withdrawPendingCount ? '' : 'ghost');
-      }
-      if (nc) {
-        nc.textContent = s.cashQrPendingCount ? `CashQR (${s.cashQrPendingCount})` : 'CashQR';
-        nc.className = 'btn ' + (s.cashQrPendingCount ? '' : 'ghost');
-      }
+      const setBadge = (id, n) => { const el = $(id); if (el) el.textContent = n > 0 ? String(n) : ''; };
+      setBadge('#bPending', s.pendingCount || 0);
+      setBadge('#mbPending', s.pendingCount || 0);
+      setBadge('#bPayouts', s.withdrawPendingCount || 0);
+      setBadge('#mbPayouts', s.withdrawPendingCount || 0);
+      setBadge('#bCashQr', s.cashQrPendingCount || 0);
+      setBadge('#mbCashQr', s.cashQrPendingCount || 0);
     } catch {}
   }
   async function toggleTrade() {
@@ -122,7 +125,7 @@
   function lock() { stopAdminStream(); KEY = ''; sessionStorage.removeItem('bn_admin_key'); $('#panel').hidden = true; $('#login').hidden = false; }
   async function enter() {
     KEY = $('#key').value.trim(); $('#lerr').textContent = '';
-    try { await api('/ping'); sessionStorage.setItem('bn_admin_key', KEY); $('#login').hidden = true; $('#panel').hidden = false; $('#key').value = ''; $('#q').focus(); startAdminStream(); loadSettings(); pending(); }
+    try { await api('/ping'); sessionStorage.setItem('bn_admin_key', KEY); $('#login').hidden = true; $('#panel').hidden = false; $('#key').value = ''; if (window.innerWidth > 760) $('#q').focus(); startAdminStream(); loadSettings(); pending(); }
     catch (e) { KEY = ''; $('#lerr').textContent = e.message; }
   }
 
@@ -142,7 +145,7 @@
       $('#main').innerHTML = '<p class="empty">Nothing found. Try a user ID like BN-123456, an order ID (e.g. #A7K2M9), a 12-digit UTR, a phone number or an email.</p>';
     } catch (e) { toast(e.message, true); }
   }
-  async function openUser(uid) { panelMode = 'user'; openOrderId = ''; try { cur = await api('/user/' + encodeURIComponent(uid)); view = { type: 'all', status: 'all' }; renderUser(); } catch (e) { toast(e.message, true); } }
+  async function openUser(uid) { panelMode = 'user'; openOrderId = ''; setActiveNav('users'); try { cur = await api('/user/' + encodeURIComponent(uid)); view = { type: 'all', status: 'all' }; renderUser(); } catch (e) { toast(e.message, true); } }
 
   // ---------- user view ----------
   function renderUser() {
@@ -202,6 +205,7 @@
   }
   function showOrder(o) {
     panelMode = 'order'; openOrderId = o.id;
+    setActiveNav(o.kind === 'withdraw' ? 'payouts' : (o.kind === 'buy' && o.method === 'cashqr') ? 'cashqr' : 'pending');
     loadSettings();
     const can = s => o.kind === 'buy' ? o.status !== s : o.status === 'pending';
     const kv = (k, v) => v === undefined || v === null || v === '' ? '' : `<div><span>${k}</span><b>${v}</b></div>`;
@@ -327,7 +331,7 @@
 
   // ---------- pending + log + backup ----------
   async function pending() {
-    panelMode = 'pending'; openOrderId = '';
+    panelMode = 'pending'; openOrderId = ''; setActiveNav('pending');
     try {
       loadSettings();
       const list = await api('/pending');
@@ -870,7 +874,7 @@
     $('#mQrText', c).focus();
   }
   async function cashQrPanel() {
-    panelMode = 'cashqr'; openOrderId = '';
+    panelMode = 'cashqr'; openOrderId = ''; setActiveNav('cashqr');
     try {
       loadSettings();
       const d = await api('/cashqr');
@@ -978,7 +982,7 @@
   }
 
   async function payoutsPanel(forceRefresh = false) {
-    panelMode = 'payouts'; openOrderId = '';
+    panelMode = 'payouts'; openOrderId = ''; setActiveNav('payouts');
     try {
       loadSettings();
       const d = await api('/payouts' + (forceRefresh ? '?refresh=1' : ''));
@@ -1125,7 +1129,19 @@
     } catch (e) { toast(e.message, true); }
   }
 
+  function goSection(sec) {
+    if (sec === 'pending') pending();
+    else if (sec === 'payouts') payoutsPanel(true);
+    else if (sec === 'cashqr') cashQrPanel();
+    else if (sec === 'users') { panelMode = 'users'; setActiveNav('users'); userbase(0); }
+    else if (sec === 'txlog') { panelMode = 'txlog'; setActiveNav('txlog'); txLog(); }
+    else if (sec === 'notifs') { panelMode = 'notifs'; setActiveNav('notifs'); pushNotifs(); }
+    else if (sec === 'audit') { panelMode = 'audit'; setActiveNav('audit'); auditLog(); }
+    else if (sec === 'backup') backup();
+  }
   $('#nTrade').onclick = toggleTrade;
-  $('#nPending').onclick = pending; $('#nPayouts').onclick = () => payoutsPanel(true); $('#nCashQr').onclick = cashQrPanel; $('#nUsers').onclick = () => { panelMode = 'users'; userbase(0); }; $('#nTxLog').onclick = () => { panelMode = 'txlog'; txLog(); }; $('#nNotifs').onclick = () => { panelMode = 'notifs'; pushNotifs(); }; $('#nAudit').onclick = () => { panelMode = 'audit'; auditLog(); }; $('#nBackup').onclick = backup; $('#nLock').onclick = lock;
+  $('#nLock').onclick = lock;
+  document.querySelectorAll('.ntab[data-sec]').forEach(b => b.onclick = () => goSection(b.dataset.sec));
+  document.querySelectorAll('.md-btn[data-dock]').forEach(b => b.onclick = () => { goSection(b.dataset.dock); window.scrollTo(0, 0); });
   if (KEY) api('/ping').then(() => { $('#login').hidden = true; $('#panel').hidden = false; startAdminStream(); loadSettings(); pending(); }).catch(() => {});
 })();
