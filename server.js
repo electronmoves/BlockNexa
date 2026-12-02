@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
   if (!cols('upis').includes('reset_at')) db.exec('ALTER TABLE upis ADD COLUMN reset_at INTEGER NOT NULL DEFAULT 0');
   if (!cols('orders').includes('expires_at')) db.exec('ALTER TABLE orders ADD COLUMN expires_at INTEGER');
   if (!cols('orders').includes('timer_ends_at')) db.exec('ALTER TABLE orders ADD COLUMN timer_ends_at INTEGER');
+  if (!cols('orders').includes('grabbed_at')) db.exec('ALTER TABLE orders ADD COLUMN grabbed_at INTEGER');
   if (!cols('orders').includes('pay_method')) db.exec("ALTER TABLE orders ADD COLUMN pay_method TEXT NOT NULL DEFAULT 'upi'");
   if (!cols('orders').includes('qr_payload')) db.exec('ALTER TABLE orders ADD COLUMN qr_payload TEXT');
   if (!cols('orders').includes('qr_expires_at')) db.exec('ALTER TABLE orders ADD COLUMN qr_expires_at INTEGER');
@@ -264,18 +265,31 @@ const item = o => ({
   hasQr: !!o.qr_payload,
   qrExpiresAt: o.qr_expires_at || undefined,
   expiresAt: o.expires_at || undefined,
+  grabbedAt: o.grabbed_at || undefined,
   timerEndsAt: o.timer_ends_at || undefined,
   payoutState: o.payout_state === 'broadcasted' ? 'broadcasted' : undefined,
 });
 const buySellEnabled = () => { const r = S("SELECT value FROM settings WHERE key='buy_sell_enabled'").get(); return !r || r.value !== '0'; };
 const cashQrEnabled = () => { const r = S("SELECT value FROM settings WHERE key='cashqr_enabled'").get(); return !r || r.value !== '0'; };
+const cashQrConfig = () => {
+  const g = k => { const r = S('SELECT value FROM settings WHERE key=?').get(k); return r ? Number(r.value) : NaN; };
+  const min = Number.isInteger(g('cashqr_min_inr')) && g('cashqr_min_inr') >= 100 ? g('cashqr_min_inr') : CFG.MIN_CASHQR_INR;
+  const maxRaw = g('cashqr_max_inr');
+  const max = Number.isInteger(maxRaw) && maxRaw >= min ? maxRaw : Math.max(min, CFG.MAX_CASHQR_INR);
+  const stepRaw = g('cashqr_step');
+  const step = Number.isInteger(stepRaw) && stepRaw >= 1 ? stepRaw : CFG.CASHQR_STEP;
+  return { min, max, step };
+};
 const buySellReason = () => { const r = S("SELECT value FROM settings WHERE key='buy_sell_reason'").get(); return (r && r.value) || ''; };
 const BUY_SELL_OFF_MSG = "Buy, Sell & Withdrawal services are currently disabled. We'll notify you.";
 const buySellOffMsg = () => buySellReason() || BUY_SELL_OFF_MSG;
 const BUY_EXPIRE_MS = 5 * 60 * 1000;
 const CASHQR_TTL_MS = 60 * 1000;
 const WITHDRAW_TIMER_MS = 60 * 60 * 1000;
-const ratesPayload = () => ({ buy: CFG.BUY_RATE, sell: CFG.SELL_RATE, minBuyUsdt: CFG.MIN_BUY_USDT, maxBuyInr: CFG.MAX_BUY_INR, minSellUsdt: CFG.MIN_SELL_USDT, minWithdraw: CFG.MIN_WITHDRAW, minCashQrInr: CFG.MIN_CASHQR_INR, maxCashQrInr: CFG.MAX_CASHQR_INR, cashQrStep: CFG.CASHQR_STEP, cashQrEnabled: cashQrEnabled(), googleClientId: CFG.GOOGLE_CLIENT_ID, buySellEnabled: buySellEnabled(), buySellReason: buySellReason() });
+const ratesPayload = () => {
+  const cqr = cashQrConfig();
+  return { buy: CFG.BUY_RATE, sell: CFG.SELL_RATE, minBuyUsdt: CFG.MIN_BUY_USDT, maxBuyInr: CFG.MAX_BUY_INR, minSellUsdt: CFG.MIN_SELL_USDT, minWithdraw: CFG.MIN_WITHDRAW, minCashQrInr: cqr.min, maxCashQrInr: cqr.max, cashQrStep: cqr.step, cashQrEnabled: cashQrEnabled(), googleClientId: CFG.GOOGLE_CLIENT_ID, buySellEnabled: buySellEnabled(), buySellReason: buySellReason() };
+};
 
 // Real-time Server-Sent Events (SSE) hub so open User & Admin screens update immediately without refresh
 const userStreams = new Map(), adminStreams = new Set();
@@ -292,9 +306,7 @@ setInterval(() => {
 const expireOrders = () => {
   const t = now();
   const c1 = S("UPDATE orders SET status='failed', fail_reason='Order expired after 5 minutes without payment.', updated_at=? WHERE type='buy' AND COALESCE(pay_method,'upi')='upi' AND utr IS NULL AND status='pending' AND expires_at IS NOT NULL AND expires_at<=?").run(t, t).changes;
-  const c2 = S("UPDATE orders SET status='failed', fail_reason='CashQR request timed out after 5 minutes.', updated_at=? WHERE type='buy' AND pay_method='cashqr' AND qr_payload IS NULL AND status='pending' AND expires_at IS NOT NULL AND expires_at<=?").run(t, t).changes;
-  const c3 = S("UPDATE orders SET status='failed', fail_reason='CashQR expired after 1 minute without payment.', updated_at=? WHERE type='buy' AND pay_method='cashqr' AND qr_payload IS NOT NULL AND utr IS NULL AND status='pending' AND qr_expires_at IS NOT NULL AND qr_expires_at<=?").run(t, t).changes;
-  if (c1 + c2 + c3 > 0) { pushAllUsers({ type: 'sync' }); pushAdmins({ type: 'admin_sync' }); }
+  if (c1 > 0) { pushAllUsers({ type: 'sync' }); pushAdmins({ type: 'admin_sync' }); }
 };
 setInterval(expireOrders, 10000).unref();
 const upiLink = o => `upi://pay?pa=${o.upi || CFG.UPI_ID}&pn=${encodeURIComponent(CFG.UPI_NAME)}&am=${Number(o.inr).toFixed(2)}&cu=INR&tn=${encodeURIComponent('BN ' + o.public_id)}`;
@@ -625,14 +637,15 @@ V.post('/buy', limiter(20), (req, res) => {
   const pid = newOrderId(), t = now(), exp = t + BUY_EXPIRE_MS;
   if (method === 'cashqr') {
     if (!cashQrEnabled()) return res.status(503).json({ error: 'CashQR is currently unavailable. Please use UPI.' });
-    if (!Number.isInteger(inr) || inr < CFG.MIN_CASHQR_INR || inr > CFG.MAX_CASHQR_INR || inr % CFG.CASHQR_STEP !== 0) {
-      return res.status(400).json({ error: `Enter an ATM amount between ₹${CFG.MIN_CASHQR_INR} and ₹${CFG.MAX_CASHQR_INR} (multiple of ₹${CFG.CASHQR_STEP}).` });
+    const cqr = cashQrConfig();
+    if (!Number.isInteger(inr) || inr < cqr.min || inr > cqr.max || inr % cqr.step !== 0) {
+      return res.status(400).json({ error: `Enter an ATM amount between ₹${cqr.min} and ₹${cqr.max} (multiple of ₹${cqr.step}).` });
     }
     const um = Math.round(inr * 1e6 / CFG.BUY_RATE);
     const sig = signWithRing(buyOrderPayload(pid, req.user.id, inr, um, t));
-    S("INSERT INTO orders(public_id,user_id,type,pay_method,inr,rate,usdt_micro,order_sig,expires_at,created_at,updated_at) VALUES(?,?,'buy','cashqr',?,?,?,?,?,?,?)").run(pid, req.user.id, inr, CFG.BUY_RATE, um, sig, exp, t, t);
+    S("INSERT INTO orders(public_id,user_id,type,pay_method,inr,rate,usdt_micro,order_sig,expires_at,created_at,updated_at) VALUES(?,?,'buy','cashqr',?,?,?,?,NULL,?,?)").run(pid, req.user.id, inr, CFG.BUY_RATE, um, sig, t, t);
     const created = S('SELECT * FROM orders WHERE public_id=?').get(pid);
-    notifyAdminOrder(created, req.user, 'New CashQR request (upload ATM QR within 5 min)');
+    notifyAdminOrder(created, req.user, 'New CashQR request (open CashQR tab to Grab Order)');
     pushUser(req.user.id, { type: 'sync' }); pushAdmins({ type: 'admin_sync', orderId: created.public_id });
     return res.status(201).json(item(created));
   }
@@ -886,62 +899,6 @@ A.post('/orders/:id/status', (req, res) => {
   if (r.err) return res.status(r.code).json({ error: r.err });
   pushUser(r.order.user_id, { type: 'order', order: item(r.order) }); pushAdmins({ type: 'admin_sync', orderId: r.order.public_id });
   res.json({ order: orderView(r.order) });
-});
-A.get('/orders/:id/seal', (req, res) => {
-  const pid = String(req.params.id).toUpperCase();
-  const o = S('SELECT * FROM orders WHERE public_id=?').get(pid);
-  if (!o) return res.status(404).json({ error: 'Order not found.' });
-  const u = S('SELECT uid FROM users WHERE id=?').get(o.user_id);
-  const integrity = verifyOrderIntegrity(o);
-  const ordPayload = orderPayloadOf(o);
-  const ordSlot = findRingSlot(ordPayload, o.order_sig);
-  const rows = S('SELECT l.*, ord.public_id AS order_pid, ord.type AS order_type FROM ledger l LEFT JOIN orders ord ON ord.id=l.order_id WHERE l.user_id=? ORDER BY l.id ASC').all(o.user_id);
-  let prevSig = null, runningMicro = 0;
-  const chain = rows.map((r, idx) => {
-    const lPay = ledgerPayload(prevSig, r.user_id, r.order_id, r.type, r.usdt_micro, r.created_at);
-    const slot = findRingSlot(lPay, r.sig);
-    let buyOrderValid = null;
-    if (r.type === 'buy_credit' && r.order_id) {
-      const bo = S('SELECT * FROM orders WHERE id=?').get(r.order_id);
-      buyOrderValid = !!(bo && bo.type === 'buy' && bo.user_id === o.user_id && bo.usdt_micro === r.usdt_micro && verifyWithRing(orderPayloadOf(bo), bo.order_sig));
-    }
-    runningMicro += r.usdt_micro;
-    const step = {
-      step: idx + 1,
-      type: r.type,
-      orderId: r.order_pid || null,
-      isThisOrder: r.order_id === o.id,
-      usdt: usdt(r.usdt_micro),
-      runningBalance: usdt(runningMicro),
-      prevSig: prevSig || 'GENESIS',
-      payload: lPay,
-      sig: r.sig || null,
-      valid: slot > 0 && (buyOrderValid === null || buyOrderValid),
-      ringSlot: slot || null,
-      buyOrderValid,
-      at: r.created_at,
-    };
-    prevSig = r.sig;
-    return step;
-  });
-  res.json({
-    orderId: o.public_id,
-    kind: o.type,
-    userUid: u ? u.uid : String(o.user_id),
-    ringSize: CFG.SEAL_SIGNATURES.length,
-    sealKeysConfigured: sealKeysConfigured(),
-    overallOk: integrity.ok,
-    tamper: !!integrity.tamper,
-    reason: integrity.ok ? null : integrity.reason,
-    orderSeal: {
-      payload: ordPayload,
-      sig: o.order_sig || null,
-      valid: ordSlot > 0,
-      ringSlot: ordSlot || null,
-    },
-    ledgerChain: chain,
-    finalBalanceUsdt: usdt(runningMicro),
-  });
 });
 A.post('/orders/:id/timer', (req, res) => {
   const pid = String(req.params.id).toUpperCase(), o = S('SELECT * FROM orders WHERE public_id=?').get(pid);
@@ -1209,7 +1166,7 @@ A.get('/cashqr', (req, res) => {
   expireOrders();
   const pending = S("SELECT * FROM orders WHERE type='buy' AND pay_method='cashqr' AND status='pending' ORDER BY id ASC").all().map(orderView);
   const recent = S("SELECT * FROM orders WHERE type='buy' AND pay_method='cashqr' AND status!='pending' ORDER BY id DESC LIMIT 20").all().map(orderView);
-  res.json({ enabled: cashQrEnabled(), pending, recent });
+  res.json({ enabled: cashQrEnabled(), limits: cashQrConfig(), pending, recent });
 });
 A.post('/cashqr/toggle', (req, res) => {
   const enabled = !!(req.body || {}).enabled;
@@ -1217,6 +1174,37 @@ A.post('/cashqr/toggle', (req, res) => {
   audit(enabled ? 'enable_cashqr' : 'disable_cashqr', null, {});
   pushAllUsers({ type: 'settings', rates: ratesPayload() }); pushAdmins({ type: 'admin_sync' });
   res.json({ enabled });
+});
+A.post('/cashqr/limits', (req, res) => {
+  const b = req.body || {};
+  const min = Number(b.minInr), max = Number(b.maxInr), step = Number(b.stepInr);
+  if (!Number.isInteger(min) || min < 100 || min > 500000) return res.status(400).json({ error: 'Minimum CashQR amount must be a whole rupee value between ₹100 and ₹5,00,000.' });
+  if (!Number.isInteger(max) || max < min || max > 1000000) return res.status(400).json({ error: 'Maximum CashQR amount must be at least the minimum (up to ₹10,00,000).' });
+  if (!Number.isInteger(step) || step < 1 || step > max) return res.status(400).json({ error: 'Step multiple must be a valid whole rupee amount (e.g. ₹100 or ₹500).' });
+  if (min % step !== 0 || max % step !== 0) return res.status(400).json({ error: `Both Min (₹${min}) and Max (₹${max}) must be multiples of Step (₹${step}).` });
+  db.transaction(() => {
+    S("INSERT INTO settings(key,value) VALUES('cashqr_min_inr',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(min));
+    S("INSERT INTO settings(key,value) VALUES('cashqr_max_inr',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(max));
+    S("INSERT INTO settings(key,value) VALUES('cashqr_step',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(step));
+  })();
+  audit('cashqr_limits_updated', null, { minInr: min, maxInr: max, stepInr: step });
+  pushAllUsers({ type: 'settings', rates: ratesPayload() }); pushAdmins({ type: 'admin_sync' });
+  res.json({ limits: cashQrConfig() });
+});
+A.post('/cashqr/:id/grab', (req, res) => {
+  const pid = String(req.params.id).toUpperCase(), o = S("SELECT * FROM orders WHERE public_id=? AND type='buy'").get(pid);
+  if (!o) return res.status(404).json({ error: 'Buy order not found.' });
+  if (o.pay_method !== 'cashqr') return res.status(409).json({ error: 'Only CashQR orders can be grabbed.' });
+  if (o.status !== 'pending') return res.status(409).json({ error: `This order is already ${o.status}.` });
+  const raw = (req.body || {}).minutes;
+  const mins = raw === undefined ? 10 : Number(raw);
+  if (!Number.isFinite(mins) || mins < 1 || mins > 1440) return res.status(400).json({ error: 'Enter a time between 1 and 1440 minutes.' });
+  const t = now(), endsAt = t + Math.round(mins * 60 * 1000);
+  S("UPDATE orders SET pay_method='cashqr', grabbed_at=COALESCE(grabbed_at,?), timer_ends_at=?, expires_at=NULL, updated_at=? WHERE id=?").run(t, endsAt, t, o.id);
+  audit('cashqr_grabbed', S('SELECT uid FROM users WHERE id=?').get(o.user_id).uid, { order: o.public_id, minutes: Math.round(mins * 100) / 100, endsAt });
+  const fresh = S('SELECT * FROM orders WHERE id=?').get(o.id);
+  pushUser(o.user_id, { type: 'order', order: item(fresh) }); pushAdmins({ type: 'admin_sync', orderId: o.public_id });
+  res.json({ order: orderView(fresh) });
 });
 A.post('/cashqr/preview', async (req, res) => {
   const payload = String((req.body || {}).payload || '').trim();
@@ -1229,11 +1217,11 @@ A.post('/cashqr/:id/qr', (req, res) => {
   const pid = String(req.params.id).toUpperCase(), o = S("SELECT * FROM orders WHERE public_id=? AND type='buy'").get(pid);
   if (!o) return res.status(404).json({ error: 'Buy order not found.' });
   if (o.status === 'success') return res.status(409).json({ error: 'This order is already marked as success.' });
-  if (o.status !== 'pending' && o.pay_method !== 'cashqr') return res.status(409).json({ error: o.fail_reason || 'This order is no longer pending.' });
+  if (o.status !== 'pending') return res.status(409).json({ error: o.fail_reason || 'This order is no longer pending.' });
   const payload = String((req.body || {}).payload || '').trim();
   if (payload.length < 4 || payload.length > 2000) return res.status(400).json({ error: 'QR data is empty or invalid.' });
-  const t = now(), qrExp = t + CASHQR_TTL_MS, ordExp = Math.max(o.expires_at || 0, qrExp + 60000);
-  S("UPDATE orders SET pay_method='cashqr', status='pending', fail_reason=NULL, qr_payload=?, qr_expires_at=?, expires_at=?, updated_at=? WHERE id=?").run(payload, qrExp, ordExp, t, o.id);
+  const t = now(), qrExp = t + CASHQR_TTL_MS;
+  S("UPDATE orders SET pay_method='cashqr', status='pending', fail_reason=NULL, grabbed_at=COALESCE(grabbed_at,?), qr_payload=?, qr_expires_at=?, expires_at=NULL, updated_at=? WHERE id=?").run(t, payload, qrExp, t, o.id);
   audit('cashqr_attached', S('SELECT uid FROM users WHERE id=?').get(o.user_id).uid, { order: o.public_id, qrExpiresAt: qrExp });
   const fresh = S('SELECT * FROM orders WHERE id=?').get(o.id);
   pushUser(o.user_id, { type: 'order', order: item(fresh) }); pushAdmins({ type: 'admin_sync', orderId: o.public_id });

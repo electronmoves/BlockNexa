@@ -203,59 +203,24 @@
       else showOrder(d.order);
     } catch (e) { toast(e.message, true); }
   }
-  async function openSealInspector(orderId) {
+  async function openGrabCashQrModal(order, afterFn) {
+    const curMins = order.timerEndsAt ? Math.max(1, Math.ceil((order.timerEndsAt - Date.now()) / 60000)) : 10;
+    const r = await ask({
+      title: order.grabbedAt ? `Update QR Time for #${order.id}` : `✋ Grab CashQR Order #${order.id}`,
+      html: `<p>Amount: <b>₹${f2(order.inr)}</b> (${f2(order.usdt)} USDT) · User: <b>${esc(order.user.uid)}</b></p><p class="mut">Grabbing immediately transforms the user’s screen to <b>“Operator Grabbed Your Order · Preparing QR”</b> with a live arrival countdown (and zero auto-fail limit).</p>`,
+      num: { label: 'Estimated time to get ATM QR (minutes)', value: curMins, preview: v => v >= 1 && v <= 1440 ? `User screen shows live countdown: <b>${Math.round(v)}:00</b>` : '<span class="why">Enter 1 to 1440 minutes</span>' },
+      chips: ['5 min', '10 min', '15 min', '20 min', '30 min'],
+      ok: order.grabbedAt ? 'Update QR Time' : '✋ Grab Order Now'
+    });
+    if (!r) return;
+    const mins = +r.num;
+    if (!(mins >= 1 && mins <= 1440)) return toast('Enter a time between 1 and 1440 minutes.', true);
     try {
-      const s = await api(`/orders/${encodeURIComponent(orderId)}/seal`);
-      const m = $('#mdl'), c = $('#mcard');
-      const shortH = h => !h ? '—' : h === 'GENESIS' ? 'GENESIS (Start of Passbook)' : `${h.slice(0, 12)}…${h.slice(-10)}`;
-      const chainHtml = s.ledgerChain.length
-        ? s.ledgerChain.map(st => `
-          <div style="padding:10px 12px;border-radius:12px;background:var(--bg);border:1px solid ${st.isThisOrder ? 'var(--primary)' : st.valid ? 'var(--border)' : 'var(--error)'};margin-top:8px;text-align:left">
-            <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
-              <b style="font-size:13px">Step #${st.step} · ${esc(st.type)}${st.orderId ? ' (#' + esc(st.orderId) + ')' : ''}${st.isThisOrder ? ' <span class="active-badge">← THIS ORDER</span>' : ''}</b>
-              <b style="color:${st.usdt >= 0 ? 'var(--success)' : 'var(--accent-soft)'};font-size:13px">${st.usdt >= 0 ? '+' : ''}${f2(st.usdt)} USDT</b>
-            </div>
-            <div class="mono" style="margin-top:6px;color:var(--text2);font-size:11.5px">
-              <div>Prev Sig: <span style="color:var(--text)">${esc(shortH(st.prevSig))}</span></div>
-              <div>This Sig: <span style="color:${st.valid ? 'var(--success)' : 'var(--error)'}">${esc(st.sig || 'MISSING')}</span></div>
-            </div>
-            <div style="display:flex;justify-content:space-between;gap:8px;margin-top:5px;font-size:11.5px;flex-wrap:wrap">
-              <span style="color:${st.valid ? 'var(--success)' : 'var(--error)'};font-weight:700">${st.valid ? `✓ Verified (Matched Ring Key #${st.ringSlot} of ${s.ringSize})` : '🚨 Invalid / Broken Sig'}</span>
-              <span class="mut">Balance after: <b>${f2(st.runningBalance)} USDT</b></span>
-            </div>
-          </div>`).join('')
-        : '<p class="mut">No ledger entries yet for this user.</p>';
-
-      c.innerHTML = `
-        <h3>🔍 Seal &amp; Ledger Chain · #${esc(s.orderId)}</h3>
-        <div style="padding:10px 12px;border-radius:12px;margin:10px 0;background:${s.overallOk ? 'rgba(16,185,129,.14)' : 'rgba(248,113,113,.14)'};border:1px solid ${s.overallOk ? 'var(--primary)' : 'var(--error)'}">
-          <b style="color:${s.overallOk ? 'var(--success)' : 'var(--error)'}">${s.overallOk ? `✓ 100% SEAL & LEDGER VERIFIED (${s.ringSize}-Key Ring)` : '⚠ ' + esc(s.reason || 'Verification Failed')}</b>
-          <small style="display:block;margin-top:3px">User: <b>${esc(s.userUid)}</b> · Type: <b>${esc(s.kind.toUpperCase())}</b> · Verified Balance: <b>${f2(s.finalBalanceUsdt)} USDT</b></small>
-        </div>
-        <div style="max-height:58vh;overflow-y:auto;padding-right:2px">
-          <div style="padding:11px 12px;border-radius:12px;background:var(--elev);border:1px solid var(--border);text-align:left">
-            <b style="font-size:13px">1. Order Cheque Seal (orders.order_sig)</b>
-            <small style="display:block;margin-top:4px">Stamped Data:</small>
-            <div class="mono" style="margin-top:2px;color:var(--text);font-size:11.5px">${esc(s.orderSeal.payload)}</div>
-            <small style="display:block;margin-top:6px">64-Hex HMAC Seal:</small>
-            <div class="mono" style="margin-top:2px;color:${s.orderSeal.valid ? 'var(--success)' : 'var(--error)'};font-size:11.5px">${esc(s.orderSeal.sig || 'MISSING')}</div>
-            <div style="margin-top:6px;font-size:12px;font-weight:700;color:${s.orderSeal.valid ? 'var(--success)' : 'var(--error)'}">
-              ${s.orderSeal.valid ? `✓ Authentic — Randomly signed by Ring Signature #${s.orderSeal.ringSlot} of ${s.ringSize}` : '🚨 Order Seal Mismatch / Missing'}
-            </div>
-          </div>
-          <div style="margin-top:12px;text-align:left">
-            <b style="font-size:13px">2. Linked Passbook Chain (${s.ledgerChain.length} step${s.ledgerChain.length === 1 ? '' : 's'})</b>
-            <small style="display:block">Each step locks the previous step’s signature inside it:</small>
-            ${chainHtml}
-          </div>
-        </div>
-        <div class="mbtns"><button class="btn" id="sealClose">Close Inspector</button></div>`;
-      m.hidden = false;
-      const close = () => { m.hidden = true; document.removeEventListener('keydown', onKey); };
-      const onKey = e => { if (e.key === 'Escape') close(); };
-      document.addEventListener('keydown', onKey);
-      $('#sealClose', c).onclick = close;
-      $('#sealClose', c).focus();
+      const d = await api(`/cashqr/${encodeURIComponent(order.id)}/grab`, { method: 'POST', body: { minutes: mins } });
+      toast(`Order #${order.id} grabbed (${mins}m ETA shown live to user)`);
+      loadSettings();
+      if (typeof afterFn === 'function') afterFn(d.order);
+      else cashQrPanel();
     } catch (e) { toast(e.message, true); }
   }
   function showOrder(o) {
@@ -269,9 +234,9 @@
       ? (o.timerEndsAt ? `<span style="color:#93C5FD" data-cqr-t="${o.timerEndsAt}">Processing · ${fmtRem(o.timerEndsAt)}</span>` : 'Not set (user sees Pending)') : '';
     const cqrStatusHtml = !isCqr ? '' : o.utr ? `<span style="color:var(--success)">UTR submitted (${esc(o.utr)})</span>`
       : (o.hasQr && o.qrExpiresAt > Date.now()) ? `<span style="color:var(--success)" data-cqr-t="${o.qrExpiresAt}">QR active · ${fmtRem(o.qrExpiresAt)}</span>`
-      : o.hasQr ? '<span class="why">QR expired (1 min elapsed) — assign a fresh QR</span>'
-      : (o.status === 'pending' && o.expiresAt) ? `<span data-cqr-t="${o.expiresAt}">Waiting for QR · ${fmtRem(o.expiresAt)}</span>`
-      : 'Waiting for QR';
+      : o.hasQr ? '<span style="color:#FBBF24">1-min QR window ended — send fresh QR anytime</span>'
+      : (o.grabbedAt || o.timerEndsAt) ? `<span style="color:#7DD3FC" ${o.timerEndsAt ? `data-cqr-t="${o.timerEndsAt}"` : ''}>✋ Grabbed · QR ETA ${o.timerEndsAt ? fmtRem(o.timerEndsAt) : 'in progress'}</span>`
+      : '<span style="color:#FBBF24">Waiting in queue (click Grab Order)</span>';
     const showQrAssign = o.kind === 'buy' && (o.status === 'pending' || (isCqr && o.status !== 'success'));
     const showAutoWd = o.kind === 'withdraw' && o.status === 'pending';
     const showSellBox = o.kind === 'sell' && o.status === 'pending';
@@ -325,17 +290,18 @@
       </div>` : ''}
       ${showQrAssign ? `<div class="cqr-box">
         <div>
-          <b>${o.hasQr && o.qrExpiresAt > Date.now() ? 'CashQR Active on User Screen' : 'Assign CashQR to User'} · ₹${f2(o.inr)}</b>
-          <small style="display:block;margin-top:3px">${o.hasQr && o.qrExpiresAt > Date.now() ? 'User can currently see the 1-minute QR. You can replace or resend a new QR below.' : 'Upload/scan the ATM QR photo, pick a UPI ID, or paste QR text to send a clean 1-minute QR to this order.'}</small>
+          <b>${o.hasQr && o.qrExpiresAt > Date.now() ? 'CashQR Active on User Screen' : (o.grabbedAt || o.timerEndsAt) ? '✋ CashQR Grabbed — Send ATM QR' : 'CashQR Queue — Grab Order & Assign QR'} · ₹${f2(o.inr)}</b>
+          <small style="display:block;margin-top:3px">${o.hasQr && o.qrExpiresAt > Date.now() ? 'User can currently see the 1-minute QR. You can replace or resend a new QR below.' : (o.grabbedAt || o.timerEndsAt) ? 'User sees “Operator Grabbed Your Order” with your live ETA. Upload/scan the ATM QR photo or assign QR when ready.' : 'Step 1: Click Grab Order to switch the user’s screen to Preparing QR with an arrival timer. Step 2: Assign the ATM QR when ready.'}</small>
         </div>
         <input type="file" id="ordQrFile" accept="image/*" capture="environment" hidden>
         <div class="cqr-acts">
-          <button class="btn" id="ordAssignQr">${o.hasQr ? 'Replace / Resend QR' : 'Assign QR to Order'}</button>
+          ${!o.hasQr && !o.utr ? `<button class="btn" id="ordGrabCqr">${(o.grabbedAt || o.timerEndsAt) ? '⏱ Update QR ETA' : '✋ Grab Order & Set Time'}</button>` : ''}
+          <button class="btn ${(o.grabbedAt || o.timerEndsAt || o.hasQr) ? '' : 'ghost'}" id="ordAssignQr">${o.hasQr ? 'Replace / Resend QR' : 'Assign QR to Order'}</button>
           <button class="btn ghost" id="ordScanQr">Scan / Upload ATM QR Photo</button>
           <button class="btn ghost" id="ordPasteQr">Paste QR Text</button>
         </div>
       </div>` : ''}
-      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap"><button class="btn ghost" id="seeSeal">🔍 See Seal</button>${o.status === 'pending' ? `<button class="btn ghost" id="setTimer">${o.timerEndsAt ? 'Edit timer' : 'Set timer'}</button>` : ''}${can('success') ? `<button class="btn" id="ok" ${o.tamper ? 'disabled' : ''}>Mark success</button>` : ''}${can('failed') ? '<button class="btn danger" id="bad">Mark failed</button>' : ''}</div>
+      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">${o.status === 'pending' ? `<button class="btn ghost" id="setTimer">${o.timerEndsAt ? 'Edit timer' : 'Set timer'}</button>` : ''}${can('success') ? `<button class="btn" id="ok" ${o.tamper ? 'disabled' : ''}>Mark success</button>` : ''}${can('failed') ? '<button class="btn danger" id="bad">Mark failed</button>' : ''}</div>
       ${o.kind !== 'buy' && o.status !== 'pending' ? '<p class="mut" style="margin-top:12px">Finished sells and withdrawals are locked. Use Edit balance on the user to correct anything.</p>' : ''}</div></div>`;
     bind(o);
   }
@@ -391,20 +357,22 @@
       loadSettings();
       const list = await api('/pending');
       const lbl = o => {
-        if (o.timerEndsAt) return `Processing · ${fmtRem(o.timerEndsAt)}`;
         if (o.kind === 'buy' && o.method === 'cashqr') {
           if (o.utr) return 'Processing (UTR)';
           if (o.hasQr && o.qrExpiresAt > Date.now()) return `QR active · ${fmtRem(o.qrExpiresAt)}`;
-          if (o.expiresAt) return `Waiting QR · ${fmtRem(o.expiresAt)}`;
-          return 'Waiting QR';
+          if (o.grabbedAt || o.timerEndsAt) return o.timerEndsAt ? `Grabbed · ${fmtRem(o.timerEndsAt)}` : 'Grabbed';
+          return 'Waiting Grab';
         }
+        if (o.timerEndsAt) return `Processing · ${fmtRem(o.timerEndsAt)}`;
         if (o.kind === 'buy' && o.utr) return 'Processing (UTR)';
         return 'Pending';
       };
       const rowP = o => {
         const isCqr = o.kind === 'buy' && o.method === 'cashqr';
-        const timerAttr = o.timerEndsAt ? ` data-cqr-t="${o.timerEndsAt}"` : (isCqr && !o.utr ? (o.hasQr && o.qrExpiresAt > Date.now() ? ` data-cqr-t="${o.qrExpiresAt}"` : o.expiresAt ? ` data-cqr-t="${o.expiresAt}"` : '') : '');
-        const bCls = o.utr ? 'success' : o.timerEndsAt ? 'processing' : 'pending';
+        const timerAttr = isCqr && !o.utr
+          ? (o.hasQr && o.qrExpiresAt > Date.now() ? ` data-cqr-t="${o.qrExpiresAt}"` : o.timerEndsAt ? ` data-cqr-t="${o.timerEndsAt}"` : '')
+          : (o.timerEndsAt ? ` data-cqr-t="${o.timerEndsAt}"` : '');
+        const bCls = o.utr ? 'success' : (o.timerEndsAt || o.grabbedAt) ? 'processing' : 'pending';
         const isWd = o.kind === 'withdraw' && o.sealOk && !o.payoutState;
         const sealPill = o.sealOk
           ? '<span class="active-badge">✓ Seal OK</span>'
@@ -413,9 +381,10 @@
             : '';
         return `<div class="row" data-pid="${esc(o.id)}" style="cursor:pointer;${o.tamper ? 'border-color:var(--error)' : ''}">
           <span class="t ${o.kind}">${isCqr ? 'CashQR' : TYPE[o.kind]}</span>
-          <span class="m"><b>#${esc(o.id)} · ${f2(o.usdt)} USDT${o.inr ? ' · ₹' + f2(o.inr) : ''}</b><small>${esc(o.user.uid)} · ${day(o.at)} ${clock(o.at)}${isCqr ? ' · <b>CashQR (ATM)</b>' : o.upi ? ' · UPI: <b>' + esc(o.upi) + '</b>' : o.address ? ' · <span class="mono">' + esc(o.address.slice(0, 10) + '…' + o.address.slice(-6)) + '</span>' : ''}${o.kind === 'buy' ? (o.utr ? ' · UTR: <b>' + esc(o.utr) + '</b>' : isCqr ? (o.hasQr ? ' · QR sent to user' : ' · Waiting for you to assign QR') : ' · no UTR yet') : ''}</small></span>
+          <span class="m"><b>#${esc(o.id)} · ${f2(o.usdt)} USDT${o.inr ? ' · ₹' + f2(o.inr) : ''}</b><small>${esc(o.user.uid)} · ${day(o.at)} ${clock(o.at)}${isCqr ? ' · <b>CashQR (ATM)</b>' : o.upi ? ' · UPI: <b>' + esc(o.upi) + '</b>' : o.address ? ' · <span class="mono">' + esc(o.address.slice(0, 10) + '…' + o.address.slice(-6)) + '</span>' : ''}${o.kind === 'buy' ? (o.utr ? ' · UTR: <b>' + esc(o.utr) + '</b>' : isCqr ? (o.hasQr ? ' · QR sent to user' : (o.grabbedAt || o.timerEndsAt) ? ' · Grabbed — preparing QR' : ' · Waiting to Grab Order') : ' · no UTR yet') : ''}</small></span>
           ${sealPill}
-          ${isCqr && !o.utr ? `<button type="button" class="btn ub-act" data-assign-pid="${esc(o.id)}">${o.hasQr ? 'Replace QR' : 'Assign QR'}</button>` : ''}
+          ${isCqr && !o.utr && !o.hasQr && !o.grabbedAt ? `<button type="button" class="btn ub-act" data-grab-pid="${esc(o.id)}">✋ Grab Order</button>` : ''}
+          ${isCqr && !o.utr ? `<button type="button" class="btn ${(o.grabbedAt || o.hasQr) ? '' : 'ghost'} ub-act" data-assign-pid="${esc(o.id)}">${o.hasQr ? 'Replace QR' : 'Assign QR'}</button>` : ''}
           ${isWd ? `<button type="button" class="btn ub-act" data-send-pid="${esc(o.id)}">Approve &amp; Send</button>` : ''}
           <span class="badge ${bCls}"${timerAttr}>${lbl(o)}</span>
         </div>`;
@@ -442,6 +411,11 @@
     m.querySelectorAll('[data-oid]').forEach(b => b.onclick = () => showOrder(cur.history.find(x => x.id === b.dataset.oid)));
     m.querySelectorAll('[data-soid]').forEach(b => b.onclick = () => showOrder((window._searchOrders || []).find(x => x.id === b.dataset.soid)));
     m.querySelectorAll('[data-pid]').forEach(b => b.onclick = () => showOrder(window._pending.find(x => x.id === b.dataset.pid)));
+    m.querySelectorAll('[data-grab-pid]').forEach(b => b.onclick = e => {
+      e.stopPropagation();
+      const o = (window._pending || []).find(x => x.id === b.dataset.grabPid);
+      if (o) openGrabCashQrModal(o, () => pending());
+    });
     m.querySelectorAll('[data-assign-pid]').forEach(b => b.onclick = e => {
       e.stopPropagation();
       const o = (window._pending || []).find(x => x.id === b.dataset.assignPid);
@@ -465,6 +439,7 @@
         };
       }
       if ($('#sellQuickOk', m)) $('#sellQuickOk', m).onclick = () => changeStatus(order, 'success');
+      if ($('#ordGrabCqr', m)) $('#ordGrabCqr', m).onclick = () => openGrabCashQrModal(order, upd => showOrder(upd));
       if ($('#ordAssignQr', m)) $('#ordAssignQr', m).onclick = () => openAssignQrModal(order, upd => showOrder(upd));
       if ($('#ordScanQr', m) && $('#ordQrFile', m)) {
         $('#ordScanQr', m).onclick = () => $('#ordQrFile', m).click();
@@ -476,7 +451,6 @@
         };
       }
       if ($('#ordPasteQr', m)) $('#ordPasteQr', m).onclick = () => openAssignQrModal(order, upd => showOrder(upd));
-      if ($('#seeSeal', m)) $('#seeSeal', m).onclick = () => openSealInspector(order.id);
       if ($('#setTimer', m)) $('#setTimer', m).onclick = () => openSetTimerModal(order, upd => showOrder(upd));
       if ($('#ok', m)) $('#ok', m).onclick = () => changeStatus(order, 'success');
       if ($('#bad', m)) $('#bad', m).onclick = () => changeStatus(order, 'failed');
@@ -934,16 +908,21 @@
     try {
       loadSettings();
       const d = await api('/cashqr');
+      const lim = d.limits || { min: 2000, max: 10000, step: 500 };
       const card = o => {
+        const isGrabbed = !!(o.grabbedAt || o.timerEndsAt);
         const badge = o.utr ? '<span class="badge success">UTR submitted</span>'
-          : (o.hasQr && o.qrExpiresAt > Date.now()) ? `<span class="badge pending" data-cqr-t="${o.qrExpiresAt}">QR active · ${fmtRem(o.qrExpiresAt)}</span>`
-          : `<span class="badge pending" data-cqr-t="${o.expiresAt}">Waiting QR · ${fmtRem(o.expiresAt)}</span>`;
-        return `<div class="cqr-card">
-          <div class="cqr-top"><div><b>#${esc(o.id)} · ₹${f2(o.inr)}</b> <small>(${f2(o.usdt)} USDT)</small><br><small>${esc(o.user.uid)} · ${esc(o.user.email || o.user.phone || '')} · ${clock(o.at)}</small></div>${badge}</div>
+          : (o.hasQr && o.qrExpiresAt > Date.now()) ? `<span class="badge success" data-cqr-t="${o.qrExpiresAt}">QR active · ${fmtRem(o.qrExpiresAt)}</span>`
+          : o.hasQr ? '<span class="badge pending">QR window ended — resend</span>'
+          : isGrabbed ? `<span class="badge processing" ${o.timerEndsAt ? `data-cqr-t="${o.timerEndsAt}"` : ''}>✋ Grabbed${o.timerEndsAt ? ' · ' + fmtRem(o.timerEndsAt) : ''}</span>`
+          : '<span class="badge pending">Waiting to Grab</span>';
+        return `<div class="cqr-card" style="${isGrabbed && !o.hasQr ? 'border-color:rgba(100,136,245,.55)' : ''}">
+          <div class="cqr-top"><div><b>#${esc(o.id)} · ₹${f2(o.inr)}</b> <small>(${f2(o.usdt)} USDT)</small><br><small><button class="link" data-uid="${esc(o.user.uid)}">${esc(o.user.uid)}</button> · ${esc(o.user.email || o.user.phone || '')} · ${day(o.at)} ${clock(o.at)}</small></div>${badge}</div>
           ${o.utr ? `<small>UTR: <b style="font-family:ui-monospace,Consolas,monospace;color:var(--text)">${esc(o.utr)}</b></small>` : ''}
           <div class="cqr-acts">
-            ${!o.utr ? `<button class="btn" data-cqr-assign="${esc(o.id)}">${o.hasQr ? 'Replace / Assign QR' : 'Assign QR'}</button><button class="btn ghost" data-cqr-scan="${esc(o.id)}">${o.hasQr ? 'Replace QR photo' : 'Scan / Upload ATM QR'}</button><button class="btn ghost" data-cqr-paste="${esc(o.id)}">Paste QR text</button>` : ''}
-            <button class="btn ghost" data-cqr-open="${esc(o.id)}">Open / Approve</button>
+            ${!o.utr && !o.hasQr ? `<button class="btn ${isGrabbed ? 'ghost' : ''}" data-cqr-grab="${esc(o.id)}">${isGrabbed ? '⏱ Update QR ETA' : '✋ Grab Order & Set Time'}</button>` : ''}
+            ${!o.utr ? `<button class="btn ${isGrabbed || o.hasQr ? '' : 'ghost'}" data-cqr-assign="${esc(o.id)}">${o.hasQr ? 'Replace / Resend QR' : 'Assign QR'}</button><button class="btn ghost" data-cqr-scan="${esc(o.id)}">${o.hasQr ? 'Replace QR photo' : 'Scan / Upload ATM QR'}</button><button class="btn ghost" data-cqr-paste="${esc(o.id)}">Paste QR text</button>` : ''}
+            <button class="btn ${o.utr ? '' : 'ghost'}" data-cqr-open="${esc(o.id)}">${o.utr ? '✓ Open & Approve' : 'Open Order'}</button>
           </div>
         </div>`;
       };
@@ -951,13 +930,26 @@
       $('#main').innerHTML = `
         <div class="card">
           <div class="head">
-            <div><h2>CashQR · ATM High-Limit Queue</h2><small>First-come, first-served · Upload ATM screen photo or assign a clean 1-minute SVG QR</small></div>
+            <div><h2>CashQR · ATM High-Limit Queue</h2><small>No auto-cancel timeout · Click <b>Grab Order</b> to switch user’s screen live to Preparing QR, then assign the ATM QR</small></div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button class="btn ${d.enabled ? '' : 'danger'}" id="cqrToggle">CashQR: ${d.enabled ? 'ON' : 'OFF'}</button>
               <button class="btn ghost" id="cqrRefresh">Refresh</button>
             </div>
           </div>
+          <form class="cqr-box" id="cqrLimitsForm" style="border-color:var(--border)">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <b>CashQR Amount Limits (Live on User Buy Screen)</b>
+              <small class="mut">Currently ₹${lim.min.toLocaleString('en-IN')} – ₹${lim.max.toLocaleString('en-IN')} (step ₹${lim.step.toLocaleString('en-IN')})</small>
+            </div>
+            <div class="cqr-lims">
+              <div><label class="mut" for="cqrMinInr">Min Amount (₹)</label><input id="cqrMinInr" type="number" min="100" step="100" value="${lim.min}" style="margin-top:4px;padding:9px 11px"></div>
+              <div><label class="mut" for="cqrMaxInr">Max Amount (₹)</label><input id="cqrMaxInr" type="number" min="100" step="100" value="${lim.max}" style="margin-top:4px;padding:9px 11px"></div>
+              <div><label class="mut" for="cqrStepInr">Step Multiple (₹)</label><input id="cqrStepInr" type="number" min="1" step="50" value="${lim.step}" style="margin-top:4px;padding:9px 11px"></div>
+            </div>
+            <div><button class="btn" type="submit" style="padding:9px 16px;font-size:13px">Save CashQR Limits</button></div>
+          </form>
           <input type="file" id="cqrFile" accept="image/*" capture="environment" hidden>
+          <h3 style="margin:18px 0 6px;font-size:15.5px">Pending CashQR Orders (${d.pending.length})</h3>
           <div class="cqr-list">${d.pending.length ? d.pending.map(card).join('') : '<p class="empty">No pending CashQR requests right now.</p>'}</div>
           ${hist ? `<h3 style="margin:20px 0 6px;font-size:15px">Recent CashQR orders</h3>${hist}` : ''}
         </div>`;
@@ -969,12 +961,26 @@
         try { const r = await api('/cashqr/toggle', { method: 'POST', body: { enabled: !d.enabled } }); toast(r.enabled ? 'CashQR turned ON' : 'CashQR turned OFF'); cashQrPanel(); }
         catch (e) { toast(e.message, true); }
       };
+      $('#cqrLimitsForm', m).onsubmit = async e => {
+        e.preventDefault();
+        const minInr = Number($('#cqrMinInr', m).value), maxInr = Number($('#cqrMaxInr', m).value), stepInr = Number($('#cqrStepInr', m).value);
+        try {
+          const r = await api('/cashqr/limits', { method: 'POST', body: { minInr, maxInr, stepInr } });
+          toast(`CashQR limits updated: ₹${r.limits.min.toLocaleString('en-IN')} – ₹${r.limits.max.toLocaleString('en-IN')} (step ₹${r.limits.step})`);
+          cashQrPanel();
+        } catch (err) { toast(err.message, true); }
+      };
       $('#cqrFile', m).onchange = async e => {
         const f = e.target.files && e.target.files[0]; e.target.value = '';
         if (!f || !targetOrder) return;
         try { const payload = await decodeQrFromFile(f); await attachCleanQr(targetOrder, payload, () => cashQrPanel()); }
         catch (err) { toast(err.message, true); openAssignQrModal(targetOrder, () => cashQrPanel()); }
       };
+      m.querySelectorAll('[data-uid]').forEach(b => b.onclick = () => openUser(b.dataset.uid));
+      m.querySelectorAll('[data-cqr-grab]').forEach(b => b.onclick = () => {
+        const o = window._cqrList.find(x => x.id === b.dataset.cqrGrab);
+        if (o) openGrabCashQrModal(o, () => cashQrPanel());
+      });
       m.querySelectorAll('[data-cqr-assign]').forEach(b => b.onclick = () => {
         const o = window._cqrList.find(x => x.id === b.dataset.cqrAssign);
         if (o) openAssignQrModal(o, () => cashQrPanel());
@@ -1085,7 +1091,6 @@
           ${o.payoutError ? `<small class="why">${esc(o.payoutError)}</small>` : ''}
           <div class="cqr-acts">
             <button class="btn" data-pay-send="${esc(o.id)}" ${(!d.enabled || !w.configured || !o.sealOk || busy) ? 'disabled' : ''}>${o.payoutState === 'broadcasted' ? 'Waiting BSC confirmation…' : busy ? 'Sending on BSC…' : `⚡ Approve & Auto-Send ${f2(o.usdt)} USDT`}</button>
-            <button class="btn ghost" data-pay-seal="${esc(o.id)}">🔍 See Seal</button>
             <button class="btn ghost" data-pay-timer="${esc(o.id)}">${o.timerEndsAt ? 'Edit Timer' : 'Set Timer'}</button>
             <button class="btn ghost" data-pay-open="${esc(o.id)}">Open / Manual</button>
           </div>
@@ -1175,7 +1180,6 @@
         const o = window._payList.find(x => x.id === b.dataset.paySend);
         if (o) approveAndSendPayout(o, () => payoutsPanel(true));
       });
-      m.querySelectorAll('[data-pay-seal]').forEach(b => b.onclick = () => openSealInspector(b.dataset.paySeal));
       m.querySelectorAll('[data-pay-timer]').forEach(b => b.onclick = () => {
         const o = window._payList.find(x => x.id === b.dataset.payTimer);
         if (o) openSetTimerModal(o, () => payoutsPanel(false));

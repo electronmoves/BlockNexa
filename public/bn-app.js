@@ -299,6 +299,11 @@
   function orderState(x) {
     if (x.status === 'success') return { cls: 'ok', label: 'Success', isProc: false };
     if (x.status === 'failed') return { cls: 'fail', label: 'Failed', isProc: false };
+    if (x.kind === 'buy' && x.method === 'cashqr' && !x.utr) {
+      if (x.hasQr && (!x.qrExpiresAt || x.qrExpiresAt > Date.now())) return { cls: 'ok', label: 'QR Ready', isProc: false };
+      if (x.grabbedAt || x.timerEndsAt) return { cls: 'proc', label: 'Order Grabbed', isProc: true };
+      return { cls: 'pend', label: 'In Queue', isProc: false };
+    }
     const isProc = !!(x.timerEndsAt || x.payoutState === 'broadcasted' || (x.kind === 'buy' && x.utr));
     return isProc ? { cls: 'proc', label: 'Processing', isProc: true } : { cls: 'pend', label: 'Pending', isProc: false };
   }
@@ -312,10 +317,16 @@
     let detail = '';
     if (x.kind === 'buy') {
       if (x.status === 'pending' && !x.utr) {
-        const expSpan = x.expiresAt ? ` · <span data-buy-left="${x.expiresAt}" style="color:var(--success);font-weight:700">${fmtClock(x.expiresAt)} left</span>` : '';
-        detail = x.method === 'cashqr'
-          ? `₹${fmt(x.inr)} · CashQR (${x.hasQr ? 'QR Ready — Tap to Pay' : 'Getting QR — Tap'})${expSpan}`
-          : `₹${fmt(x.inr)} · Tap for QR &amp; UTR${expSpan}`;
+        if (x.method === 'cashqr') {
+          detail = x.hasQr && (!x.qrExpiresAt || x.qrExpiresAt > Date.now())
+            ? `₹${fmt(x.inr)} · CashQR Ready — Tap to Scan &amp; Pay`
+            : (x.grabbedAt || x.timerEndsAt)
+              ? `₹${fmt(x.inr)} · Operator preparing your CashQR`
+              : `₹${fmt(x.inr)} · CashQR · Waiting for operator to grab`;
+        } else {
+          const expSpan = x.expiresAt ? ` · <span data-buy-left="${x.expiresAt}" style="color:var(--success);font-weight:700">${fmtClock(x.expiresAt)} left</span>` : '';
+          detail = `₹${fmt(x.inr)} · Tap for QR &amp; UTR${expSpan}`;
+        }
       } else if (x.status === 'pending' && x.utr) {
         detail = `₹${fmt(x.inr)} · UTR ${esc(x.utr)} · Verifying`;
       } else {
@@ -326,8 +337,8 @@
     } else {
       detail = `to ${esc(short(x.address))}${txSpan}`;
     }
-    const timerLine = (x.status === 'pending' && x.timerEndsAt)
-      ? `<small style="color:#93C5FD;font-weight:700">⏱ Processing · <span data-ends="${x.timerEndsAt}">${fmtLeft(x.timerEndsAt)}</span></small>` : '';
+    const timerLine = (x.status === 'pending' && x.timerEndsAt && !(x.kind === 'buy' && x.hasQr))
+      ? `<small style="color:#7DD3FC;font-weight:700">⏱ ${x.kind === 'buy' && x.method === 'cashqr' ? 'QR ETA' : 'Processing'} · <span data-ends="${x.timerEndsAt}">${fmtLeft(x.timerEndsAt)}</span></small>` : '';
     return `<a class="row tap" href="#/order/${esc(x.id)}" style="--i:${Math.min(i, 10)}"><span class="rico ${k.tone}">${icon(k.ic)}</span><div class="rmid"><b>${k.label} <small>#${esc(x.id)}</small></b>
       <small>${when(x.at)} · ${detail}</small>${timerLine}${x.reason ? `<small class="why">Reason: ${esc(x.reason)}</small>` : ''}</div>
       <div class="rend"><b>${sign[x.kind]}${fmt(x.usdt)} USDT</b>${badgeHtml(x)}</div></a>`;
@@ -335,15 +346,23 @@
   function resumeBuyBanner(list) {
     const active = (list || []).filter(o => o.kind === 'buy' && o.status === 'pending' && !o.utr && (!o.expiresAt || o.expiresAt > Date.now()));
     if (!active.length) return '';
-    return active.map(o => `<div class="resume-card">
-      <div>
-        <b>Active Buy Order #${esc(o.id)} · ₹${fmt(o.inr)} (${fmt(o.usdt)} USDT)</b>
-        <small>${o.method === 'cashqr'
-          ? (o.hasQr ? 'Your CashQR is ready — scan &amp; submit UTR now' : 'Getting your CashQR — tap to open')
-          : 'Scan QR or submit your 12-digit UTR'}${o.expiresAt ? ` · <span data-buy-left="${o.expiresAt}" style="color:var(--success);font-weight:700">${fmtClock(o.expiresAt)} left</span>` : ''}</small>
-      </div>
-      <a class="resume-btn" href="#/order/${esc(o.id)}">${o.method === 'cashqr' && !o.hasQr ? 'Open Order →' : 'View QR &amp; Submit UTR →'}</a>
-    </div>`).join('');
+    return active.map(o => {
+      const isGrabbed = o.method === 'cashqr' && !o.hasQr && (o.grabbedAt || o.timerEndsAt);
+      const subText = o.method === 'cashqr'
+        ? (o.hasQr && (!o.qrExpiresAt || o.qrExpiresAt > Date.now())
+          ? '⚡ Your CashQR is ready — scan &amp; submit UTR now'
+          : isGrabbed
+            ? `● Operator grabbed your order — preparing CashQR${o.timerEndsAt ? ` (<span data-ends="${o.timerEndsAt}">${fmtLeft(o.timerEndsAt)}</span>)` : ''}`
+            : 'Waiting in CashQR queue — tap to view live status')
+        : `Scan QR or submit your 12-digit UTR${o.expiresAt ? ` · <span data-buy-left="${o.expiresAt}" style="color:var(--success);font-weight:700">${fmtClock(o.expiresAt)} left</span>` : ''}`;
+      return `<div class="resume-card" style="${isGrabbed ? 'border-color:rgba(56,189,248,.6);background:linear-gradient(135deg,rgba(56,189,248,.2),rgba(17,28,46,.95))' : ''}">
+        <div>
+          <b>Active ${o.method === 'cashqr' ? 'CashQR' : 'Buy'} Order #${esc(o.id)} · ₹${fmt(o.inr)} (${fmt(o.usdt)} USDT)</b>
+          <small>${subText}</small>
+        </div>
+        <a class="resume-btn" href="#/order/${esc(o.id)}">${o.method === 'cashqr' && !o.hasQr ? 'View Live Status →' : 'View QR &amp; Submit UTR →'}</a>
+      </div>`;
+    }).join('');
   }
 
   let activeOrderHook = null, activeTradeSync = null;
@@ -419,7 +438,16 @@
         if (showOffPopup) setTimeout(() => buySellOffAlert(rt.buySellReason), 190);
         return;
       }
-      const cMin = rt.minCashQrInr || 2000, cMax = rt.maxCashQrInr || 10000, cStep = rt.cashQrStep || 500;
+      let cMin = rt.minCashQrInr || 2000, cMax = rt.maxCashQrInr || 10000, cStep = rt.cashQrStep || 500;
+      const makeCashQrChips = () => {
+        const set = new Set([cMin]);
+        const q1 = Math.round((cMin + (cMax - cMin) * 0.33) / cStep) * cStep;
+        const q2 = Math.round((cMin + (cMax - cMin) * 0.66) / cStep) * cStep;
+        if (q1 >= cMin && q1 <= cMax) set.add(q1);
+        if (q2 >= cMin && q2 <= cMax) set.add(q2);
+        set.add(cMax);
+        return [...set].sort((a, b) => a - b).slice(0, 4);
+      };
       let method = 'upi';
       screen(root, 'Buy USDT', `<div id="buyResumeSlot">${resumeBuyBanner(activeBuys)}</div><div class="card">
         <div class="pm-tabs" role="tablist">
@@ -438,7 +466,7 @@
         err.textContent = '';
         if (method === 'cashqr') {
           $('#binfo', root).textContent = `CashQR: ₹${+rt.buy} per USDT. ₹${fmt(cMin, 0)} to ₹${fmt(cMax, 0)} (multiples of ₹${fmt(cStep, 0)}).`;
-          $('#bchips', root).innerHTML = [2000, 4000, 6000, 10000].filter(v => v >= cMin && v <= cMax).map(v => `<button type="button" data-v="${v}">₹${fmt(v, 0)}</button>`).join('');
+          $('#bchips', root).innerHTML = makeCashQrChips().map(v => `<button type="button" data-v="${v}">₹${fmt(v, 0)}</button>`).join('');
         } else {
           $('#binfo', root).textContent = `₹${+rt.buy} per USDT. Minimum ${rt.minBuyUsdt} USDT (₹${fmt(min, 0)}), maximum ₹${fmt(rt.maxBuyInr, 0)}.`;
           $('#bchips', root).innerHTML = [1000, 2500, 5000].map(v => `<button type="button" data-v="${v}">₹${fmt(v, 0)}</button>`).join('');
@@ -452,6 +480,7 @@
       paintMethod();
       amt.oninput = upd;
       buy._syncCashQr = () => {
+        cMin = rt.minCashQrInr || 2000; cMax = rt.maxCashQrInr || 10000; cStep = rt.cashQrStep || 500;
         const btn = $('#pmCashQr', root), sub = $('#pmCashQrSub', root);
         if (!btn || !sub) return;
         btn.classList.toggle('off', rt.cashQrEnabled === false);
@@ -460,6 +489,8 @@
           cancelOpenModal();
           method = 'upi'; paintMethod();
           toast('CashQR was just turned off — switched to UPI.', true);
+        } else if (method === 'cashqr') {
+          paintMethod();
         }
       };
       $('#go', root).onclick = async e => {
@@ -468,7 +499,7 @@
         if (method === 'cashqr') {
           if (rt.cashQrEnabled === false) { buy._syncCashQr(); return; }
           if (!Number.isInteger(v) || v < cMin || v > cMax || v % cStep !== 0) return err.textContent = `Enter an amount between ₹${fmt(cMin, 0)} and ₹${fmt(cMax, 0)} (multiple of ₹${fmt(cStep, 0)}).`;
-          if (!await ask({ title: 'Confirm CashQR order', rows: [['Method', 'CashQR'], ['You pay', '₹' + fmt(v)], ['You receive', fmt(v / rt.buy, 4) + ' USDT'], ['Rate', '₹' + rt.buy + ' per USDT']], note: 'Step 1 gets your QR (up to 5 min). Once the QR appears, you have 1 minute to scan & pay.', ok: 'Request CashQR' })) return;
+          if (!await ask({ title: 'Confirm CashQR order', rows: [['Method', 'CashQR'], ['You pay', '₹' + fmt(v)], ['You receive', fmt(v / rt.buy, 4) + ' USDT'], ['Rate', '₹' + rt.buy + ' per USDT']], note: 'No auto-cancel timeout while waiting. As soon as an operator grabs your order, your screen updates live with an arrival timer and QR.', ok: 'Request CashQR' })) return;
           if (rt.buySellEnabled === false) { renderBuyForm(true); return; }
           e.target.disabled = true;
           try { activeTradeSync = null; const created = await api().buyCreate(v, 'cashqr'); location.hash = '#/order/' + created.id; } catch (x) { err.textContent = msg(x); e.target.disabled = false; }
@@ -483,7 +514,9 @@
     };
     activeTradeSync = (newRt, notify = true) => {
       const wasEnabled = rt.buySellEnabled !== false, wasCqr = rt.cashQrEnabled !== false;
+      const prevLims = `${rt.minCashQrInr}:${rt.maxCashQrInr}:${rt.cashQrStep}`;
       rt = newRt;
+      const nextLims = `${rt.minCashQrInr}:${rt.maxCashQrInr}:${rt.cashQrStep}`;
       if (rt.buySellEnabled === false && (wasEnabled || $('#go', root))) {
         cancelOpenModal();
         renderBuyForm(notify);
@@ -491,7 +524,7 @@
         const okBtn = $('#myes'); if (okBtn && !$('#mno')) okBtn.click();
         renderBuyForm(false);
         if (notify) toast('Buy, Sell & Withdrawals are now enabled!');
-      } else if ((rt.cashQrEnabled !== false) !== wasCqr && buy._syncCashQr) {
+      } else if (((rt.cashQrEnabled !== false) !== wasCqr || prevLims !== nextLims) && buy._syncCashQr) {
         buy._syncCashQr();
       }
     };
@@ -513,12 +546,18 @@
     const cleanup = () => { stopTimers(); activeOrderHook = null; };
     window.addEventListener('hashchange', cleanup, { once: true });
 
-    const orderKeySig = x => JSON.stringify([x.status, x.utr, x.hasQr, x.qrExpiresAt, x.timerEndsAt, x.txid, x.reason, x.payoutState]);
+    const orderKeySig = x => JSON.stringify([x.status, x.utr, x.hasQr, x.qrExpiresAt, x.grabbedAt, x.timerEndsAt, x.txid, x.reason, x.payoutState]);
 
     activeOrderHook = ord => {
       if (!ord || ord.id !== cur.id) return;
       if (orderKeySig(ord) === orderKeySig(cur)) return;
+      const wasGrabbed = !!(cur.grabbedAt || cur.timerEndsAt);
+      const wasQr = !!cur.hasQr;
       cur = ord;
+      if (cur.kind === 'buy' && cur.method === 'cashqr' && cur.status === 'pending' && !cur.utr) {
+        if (cur.hasQr && !wasQr) toast('⚡ Your CashQR is ready — scan & pay now!');
+        else if ((cur.grabbedAt || cur.timerEndsAt) && !wasGrabbed) toast('✓ Operator grabbed your order — preparing your CashQR!');
+      }
       paintOrder();
     };
 
@@ -561,48 +600,81 @@
       stopTimers();
       const backHref = `#/history/${cur.kind}`;
 
-      // 1) Active Unpaid CashQR Buy Order (Step 1: Getting QR, Step 2: 1-Min QR + Submit UTR)
+      // 1) Active Unpaid CashQR Buy Order (3 Distinct Visual Stages: 1. Queued [Amber] -> 2. Grabbed & Preparing QR [Cyan-Emerald] -> 3. QR Ready [Emerald])
       if (cur.kind === 'buy' && cur.status === 'pending' && !cur.utr && cur.method === 'cashqr') {
         if (!cur.hasQr) {
-          const exp = cur.expiresAt || (Date.now() + 300000);
+          const isGrabbed = !!(cur.grabbedAt || cur.timerEndsAt);
+          if (!isGrabbed) {
+            screen(root, `Order #${esc(cur.id)}`, `<div class="card center">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut">CashQR · Waiting in Queue</span>${badgeHtml(cur)}</div>
+              <div class="steps three"><span class="st wait">1. In Queue</span><span class="st">2. Getting QR</span><span class="st">3. Scan &amp; Pay</span></div>
+              <div class="cqr-hero queued">
+                <div class="cqr-wait-orb" aria-hidden="true">${icon('clock')}</div>
+                <h3 style="font:700 18.5px var(--display);color:#FDE68A">Request Sent — Waiting for Operator</h3>
+                <p class="mut" style="margin-top:6px;color:#E2E8F0">Your <b>₹${fmt(cur.inr)}</b> CashQR order is in the live queue. As soon as an operator grabs your order, this screen will transform live with your QR arrival countdown.</p>
+                <div class="note" style="margin-top:12px;background:rgba(11,18,32,.55);border-color:rgba(251,191,36,.3);color:#FDE68A">No auto-cancel timer — stay here or come back anytime.</div>
+              </div>
+              <p class="err" id="err" role="alert"></p>
+              ${detailsKvHtml(cur)}
+            </div>`, backHref);
+            wireDetailCopies(cur);
+            pollIv = setInterval(async () => {
+              if (document.hidden) return;
+              try { const s = await api().order(cur.id); if (orderKeySig(s) !== orderKeySig(cur)) activeOrderHook(s); } catch {}
+            }, 2500);
+            return;
+          }
+
+          const eta = cur.timerEndsAt || 0;
           screen(root, `Order #${esc(cur.id)}`, `<div class="card center">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut">CashQR · Step 1 of 2</span>${badgeHtml(cur)}</div>
-            <div class="steps"><span class="st on">1. Getting QR</span><span class="st">2. Scan &amp; Pay (1 min)</span></div>
-            <div class="cqr-spin" aria-hidden="true"></div>
-            <h3 style="font:700 19px var(--display)">Getting your CashQR</h3>
-            <p class="mut" style="margin-top:6px">You should receive your QR within 5 minutes.</p>
-            <div class="note" id="cqrTimer" style="color:var(--text)">Waiting time left: <b>${fmtClock(exp)}</b></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut" style="color:#7DD3FC;font-weight:600">CashQR · Operator Active</span>${badgeHtml(cur)}</div>
+            <div class="steps three"><span class="st done">✓ 1. Grabbed</span><span class="st on">● 2. Getting QR</span><span class="st">3. Scan &amp; Pay</span></div>
+            <div class="cqr-hero grabbed">
+              <div class="cqr-dual-spin" aria-hidden="true"></div>
+              <h3 style="font:700 19.5px var(--display);color:#E0F2FE">Operator Grabbed Your Order!</h3>
+              <p class="mut" style="margin-top:6px;color:#BAE6FD">Generating your <b>₹${fmt(cur.inr)}</b> ATM CashQR right now. Keep your payment app ready to scan!</p>
+              <div class="cqr-eta" id="cqrEtaBox">
+                <span>Estimated QR arrival</span>
+                <b id="cqrEtaClock">${eta > Date.now() ? fmtClock(eta) : 'Soon…'}</b>
+              </div>
+            </div>
             <p class="err" id="err" role="alert"></p>
             ${detailsKvHtml(cur)}
           </div>`, backHref);
           wireDetailCopies(cur);
-          const tick = () => {
-            const box = $('#cqrTimer', root); if (!box) return stopTimers();
-            const left = Math.max(0, Math.ceil((exp - Date.now()) / 1000));
-            if (left <= 0) {
-              stopTimers();
-              box.innerHTML = '<b style="color:var(--error)">Request timed out (5 min)</b>';
-              api().order(cur.id).then(s => { cur = s; paintOrder(); }).catch(() => {});
-            } else {
-              box.innerHTML = `Getting QR · time left: <b>${fmtClock(exp)}</b>`;
-            }
-          };
-          tickIv = setInterval(tick, 1000); tick();
+          if (eta) {
+            const tick = () => {
+              const clk = $('#cqrEtaClock', root); if (!clk) return clearInterval(tickIv);
+              const left = Math.max(0, Math.ceil((eta - Date.now()) / 1000));
+              if (left <= 0) {
+                clk.style.fontSize = '14px';
+                clk.textContent = 'Almost ready — sending QR…';
+              } else {
+                clk.style.fontSize = '21px';
+                clk.textContent = fmtClock(eta);
+              }
+            };
+            tickIv = setInterval(tick, 1000); tick();
+          }
           pollIv = setInterval(async () => {
-            try { const s = await api().order(cur.id); if (orderKeySig(s) !== orderKeySig(cur)) { cur = s; paintOrder(); } } catch {}
+            if (document.hidden) return;
+            try { const s = await api().order(cur.id); if (orderKeySig(s) !== orderKeySig(cur)) activeOrderHook(s); } catch {}
           }, 2500);
           return;
         }
+
         const exp = cur.qrExpiresAt || (Date.now() + 60000);
         const qr = `<img class="qr" id="cqrImg" src="/api/v2/buy/${esc(cur.id)}/qr.svg?t=${cur.qrExpiresAt || Date.now()}" alt="CashQR code">`;
         screen(root, `Order #${esc(cur.id)}`, `<div class="card center">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut">CashQR · Step 2 of 2</span>${badgeHtml(cur)}</div>
-          <div class="steps"><span class="st done">1. QR Ready</span><span class="st on">2. Scan &amp; Pay (1 min)</span></div>
-          ${qr}
-          <p class="mut" style="margin-top:10px">Scan this CashQR and pay exactly <b style="color:var(--text)">₹${fmt(cur.inr)}</b></p>
-          <div class="note" id="cqrTimer" style="margin-top:10px;color:var(--text)">QR expires in: <b>${fmtClock(exp)}</b></div>
-          <label class="field" style="margin-top:16px"><input id="utr" class="sm" inputmode="numeric" maxlength="12" placeholder="12-digit UTR / reference after paying" aria-label="UTR"></label>
-          <p class="err" id="err" role="alert"></p><button class="btn" id="paid">I have paid</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut" style="color:var(--success);font-weight:700">CashQR · Ready to Scan</span>${badgeHtml(cur)}</div>
+          <div class="steps three"><span class="st done">✓ 1. Grabbed</span><span class="st done">✓ 2. QR Ready</span><span class="st on">● 3. Scan &amp; Pay</span></div>
+          <div class="cqr-hero ready">
+            ${qr}
+            <p class="mut" style="margin-top:10px;color:var(--text)">Scan this CashQR and pay exactly <b>₹${fmt(cur.inr)}</b></p>
+            <div class="note" id="cqrTimer" style="margin-top:10px;background:rgba(11,18,32,.6);color:var(--text)">QR scan window: <b>${fmtClock(exp)}</b></div>
+          </div>
+          <label class="field" style="margin-top:14px"><input id="utr" class="sm" inputmode="numeric" maxlength="12" placeholder="12-digit UTR / reference after paying" aria-label="UTR"></label>
+          <p class="err" id="err" role="alert"></p><button class="btn" id="paid">Submit UTR · I have paid</button>
           ${detailsKvHtml(cur)}
         </div>`, backHref);
         wireDetailCopies(cur);
@@ -611,15 +683,17 @@
           const left = Math.max(0, Math.ceil((exp - Date.now()) / 1000));
           if (left <= 0) {
             clearInterval(tickIv);
-            box.innerHTML = '<b style="color:var(--error)">QR expired (1 min limit)</b>';
+            box.innerHTML = '<b style="color:#FBBF24">1-min QR scan window ended — stay on this page while operator sends a fresh QR</b>';
             const img = $('#cqrImg', root); if (img) img.style.opacity = '0.18';
-            const btn = $('#paid', root); if (btn) btn.disabled = true;
-            const err = $('#err', root); if (err) err.textContent = 'This CashQR expired after 1 minute. Please create a new order.';
           } else {
-            box.innerHTML = `QR expires in: <b style="color:var(--${left <= 15 ? 'error' : 'success'})">${fmtClock(exp)}</b>`;
+            box.innerHTML = `QR scan window: <b style="color:var(--${left <= 15 ? 'error' : 'success'})">${fmtClock(exp)}</b>`;
           }
         };
         tickIv = setInterval(tick, 1000); tick();
+        pollIv = setInterval(async () => {
+          if (document.hidden) return;
+          try { const s = await api().order(cur.id); if (orderKeySig(s) !== orderKeySig(cur)) activeOrderHook(s); } catch {}
+        }, 2500);
         $('#utr', root).oninput = e => e.target.value = e.target.value.replace(/\D/g, '');
         $('#paid', root).onclick = async e => {
           const u = $('#utr', root).value, err = $('#err', root);
@@ -977,18 +1051,19 @@
     };
     connect();
     // Lightweight fallback sync so Pending -> Processing timers and status updates show up even if a proxy buffers SSE
-    const recentSig = list => JSON.stringify((list || []).map(x => [x.id, x.status, x.timerEndsAt, x.utr, x.hasQr, x.txid]));
+    const recentSig = list => JSON.stringify((list || []).map(x => [x.id, x.status, x.grabbedAt, x.timerEndsAt, x.utr, x.hasQr, x.txid]));
+    const ratesSig = r => r ? JSON.stringify([r.buySellEnabled, r.buySellReason, r.cashQrEnabled, r.minCashQrInr, r.maxCashQrInr, r.cashQrStep]) : '';
     watchIv = setInterval(async () => {
       if (!user || document.hidden) return;
       try {
         const [, curName] = (location.hash || '#/home').split('/');
         const hasPending = (BN.state.recent || []).some(x => x.status === 'pending') || (BN.state.activeBuys || []).length > 0;
         if (!curName || curName === 'home' || curName === 'history' || hasPending) {
-          const prevR = BN.state.rates ? JSON.stringify([BN.state.rates.buySellEnabled, BN.state.rates.buySellReason, BN.state.rates.cashQrEnabled]) : '';
+          const prevR = ratesSig(BN.state.rates);
           const prevO = recentSig(BN.state.recent);
           const prevB = BN.state.balance ? BN.state.balance.usdt : null;
           const d = await BN.api.home();
-          const nextR = JSON.stringify([d.rates.buySellEnabled, d.rates.buySellReason, d.rates.cashQrEnabled]);
+          const nextR = ratesSig(d.rates);
           if (prevR && prevR !== nextR && BN.screens.onLive) BN.screens.onLive({ type: 'settings', rates: d.rates, usdt: d.balance.usdt }, app);
           else if ((prevO && prevO !== recentSig(d.recent)) || (prevB !== null && prevB !== d.balance.usdt)) {
             if (!curName || curName === 'home') BN.screens.home(app);
@@ -996,9 +1071,9 @@
           }
           return;
         }
-        const prev = BN.state.rates ? JSON.stringify([BN.state.rates.buySellEnabled, BN.state.rates.buySellReason, BN.state.rates.cashQrEnabled]) : '';
+        const prev = ratesSig(BN.state.rates);
         const rt = await BN.api.rates();
-        const next = JSON.stringify([rt.buySellEnabled, rt.buySellReason, rt.cashQrEnabled]);
+        const next = ratesSig(rt);
         if (prev && prev !== next && BN.screens.onLive) BN.screens.onLive({ type: 'settings', rates: rt }, app);
       } catch {}
     }, 5000);
