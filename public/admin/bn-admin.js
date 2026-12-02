@@ -203,6 +203,61 @@
       else showOrder(d.order);
     } catch (e) { toast(e.message, true); }
   }
+  async function openSealInspector(orderId) {
+    try {
+      const s = await api(`/orders/${encodeURIComponent(orderId)}/seal`);
+      const m = $('#mdl'), c = $('#mcard');
+      const shortH = h => !h ? '—' : h === 'GENESIS' ? 'GENESIS (Start of Passbook)' : `${h.slice(0, 12)}…${h.slice(-10)}`;
+      const chainHtml = s.ledgerChain.length
+        ? s.ledgerChain.map(st => `
+          <div style="padding:10px 12px;border-radius:12px;background:var(--bg);border:1px solid ${st.isThisOrder ? 'var(--primary)' : st.valid ? 'var(--border)' : 'var(--error)'};margin-top:8px;text-align:left">
+            <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+              <b style="font-size:13px">Step #${st.step} · ${esc(st.type)}${st.orderId ? ' (#' + esc(st.orderId) + ')' : ''}${st.isThisOrder ? ' <span class="active-badge">← THIS ORDER</span>' : ''}</b>
+              <b style="color:${st.usdt >= 0 ? 'var(--success)' : 'var(--accent-soft)'};font-size:13px">${st.usdt >= 0 ? '+' : ''}${f2(st.usdt)} USDT</b>
+            </div>
+            <div class="mono" style="margin-top:6px;color:var(--text2);font-size:11.5px">
+              <div>Prev Sig: <span style="color:var(--text)">${esc(shortH(st.prevSig))}</span></div>
+              <div>This Sig: <span style="color:${st.valid ? 'var(--success)' : 'var(--error)'}">${esc(st.sig || 'MISSING')}</span></div>
+            </div>
+            <div style="display:flex;justify-content:space-between;gap:8px;margin-top:5px;font-size:11.5px;flex-wrap:wrap">
+              <span style="color:${st.valid ? 'var(--success)' : 'var(--error)'};font-weight:700">${st.valid ? `✓ Verified (Matched Ring Key #${st.ringSlot} of ${s.ringSize})` : '🚨 Invalid / Broken Sig'}</span>
+              <span class="mut">Balance after: <b>${f2(st.runningBalance)} USDT</b></span>
+            </div>
+          </div>`).join('')
+        : '<p class="mut">No ledger entries yet for this user.</p>';
+
+      c.innerHTML = `
+        <h3>🔍 Seal &amp; Ledger Chain · #${esc(s.orderId)}</h3>
+        <div style="padding:10px 12px;border-radius:12px;margin:10px 0;background:${s.overallOk ? 'rgba(16,185,129,.14)' : 'rgba(248,113,113,.14)'};border:1px solid ${s.overallOk ? 'var(--primary)' : 'var(--error)'}">
+          <b style="color:${s.overallOk ? 'var(--success)' : 'var(--error)'}">${s.overallOk ? `✓ 100% SEAL & LEDGER VERIFIED (${s.ringSize}-Key Ring)` : '⚠ ' + esc(s.reason || 'Verification Failed')}</b>
+          <small style="display:block;margin-top:3px">User: <b>${esc(s.userUid)}</b> · Type: <b>${esc(s.kind.toUpperCase())}</b> · Verified Balance: <b>${f2(s.finalBalanceUsdt)} USDT</b></small>
+        </div>
+        <div style="max-height:58vh;overflow-y:auto;padding-right:2px">
+          <div style="padding:11px 12px;border-radius:12px;background:var(--elev);border:1px solid var(--border);text-align:left">
+            <b style="font-size:13px">1. Order Cheque Seal (orders.order_sig)</b>
+            <small style="display:block;margin-top:4px">Stamped Data:</small>
+            <div class="mono" style="margin-top:2px;color:var(--text);font-size:11.5px">${esc(s.orderSeal.payload)}</div>
+            <small style="display:block;margin-top:6px">64-Hex HMAC Seal:</small>
+            <div class="mono" style="margin-top:2px;color:${s.orderSeal.valid ? 'var(--success)' : 'var(--error)'};font-size:11.5px">${esc(s.orderSeal.sig || 'MISSING')}</div>
+            <div style="margin-top:6px;font-size:12px;font-weight:700;color:${s.orderSeal.valid ? 'var(--success)' : 'var(--error)'}">
+              ${s.orderSeal.valid ? `✓ Authentic — Randomly signed by Ring Signature #${s.orderSeal.ringSlot} of ${s.ringSize}` : '🚨 Order Seal Mismatch / Missing'}
+            </div>
+          </div>
+          <div style="margin-top:12px;text-align:left">
+            <b style="font-size:13px">2. Linked Passbook Chain (${s.ledgerChain.length} step${s.ledgerChain.length === 1 ? '' : 's'})</b>
+            <small style="display:block">Each step locks the previous step’s signature inside it:</small>
+            ${chainHtml}
+          </div>
+        </div>
+        <div class="mbtns"><button class="btn" id="sealClose">Close Inspector</button></div>`;
+      m.hidden = false;
+      const close = () => { m.hidden = true; document.removeEventListener('keydown', onKey); };
+      const onKey = e => { if (e.key === 'Escape') close(); };
+      document.addEventListener('keydown', onKey);
+      $('#sealClose', c).onclick = close;
+      $('#sealClose', c).focus();
+    } catch (e) { toast(e.message, true); }
+  }
   function showOrder(o) {
     panelMode = 'order'; openOrderId = o.id;
     setActiveNav(o.kind === 'withdraw' ? 'payouts' : (o.kind === 'buy' && o.method === 'cashqr') ? 'cashqr' : 'pending');
@@ -280,7 +335,7 @@
           <button class="btn ghost" id="ordPasteQr">Paste QR Text</button>
         </div>
       </div>` : ''}
-      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">${o.status === 'pending' ? `<button class="btn ghost" id="setTimer">${o.timerEndsAt ? 'Edit timer' : 'Set timer'}</button>` : ''}${can('success') ? `<button class="btn" id="ok" ${o.tamper ? 'disabled' : ''}>Mark success</button>` : ''}${can('failed') ? '<button class="btn danger" id="bad">Mark failed</button>' : ''}</div>
+      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap"><button class="btn ghost" id="seeSeal">🔍 See Seal</button>${o.status === 'pending' ? `<button class="btn ghost" id="setTimer">${o.timerEndsAt ? 'Edit timer' : 'Set timer'}</button>` : ''}${can('success') ? `<button class="btn" id="ok" ${o.tamper ? 'disabled' : ''}>Mark success</button>` : ''}${can('failed') ? '<button class="btn danger" id="bad">Mark failed</button>' : ''}</div>
       ${o.kind !== 'buy' && o.status !== 'pending' ? '<p class="mut" style="margin-top:12px">Finished sells and withdrawals are locked. Use Edit balance on the user to correct anything.</p>' : ''}</div></div>`;
     bind(o);
   }
@@ -421,6 +476,7 @@
         };
       }
       if ($('#ordPasteQr', m)) $('#ordPasteQr', m).onclick = () => openAssignQrModal(order, upd => showOrder(upd));
+      if ($('#seeSeal', m)) $('#seeSeal', m).onclick = () => openSealInspector(order.id);
       if ($('#setTimer', m)) $('#setTimer', m).onclick = () => openSetTimerModal(order, upd => showOrder(upd));
       if ($('#ok', m)) $('#ok', m).onclick = () => changeStatus(order, 'success');
       if ($('#bad', m)) $('#bad', m).onclick = () => changeStatus(order, 'failed');
@@ -1029,6 +1085,7 @@
           ${o.payoutError ? `<small class="why">${esc(o.payoutError)}</small>` : ''}
           <div class="cqr-acts">
             <button class="btn" data-pay-send="${esc(o.id)}" ${(!d.enabled || !w.configured || !o.sealOk || busy) ? 'disabled' : ''}>${o.payoutState === 'broadcasted' ? 'Waiting BSC confirmation…' : busy ? 'Sending on BSC…' : `⚡ Approve & Auto-Send ${f2(o.usdt)} USDT`}</button>
+            <button class="btn ghost" data-pay-seal="${esc(o.id)}">🔍 See Seal</button>
             <button class="btn ghost" data-pay-timer="${esc(o.id)}">${o.timerEndsAt ? 'Edit Timer' : 'Set Timer'}</button>
             <button class="btn ghost" data-pay-open="${esc(o.id)}">Open / Manual</button>
           </div>
@@ -1118,6 +1175,7 @@
         const o = window._payList.find(x => x.id === b.dataset.paySend);
         if (o) approveAndSendPayout(o, () => payoutsPanel(true));
       });
+      m.querySelectorAll('[data-pay-seal]').forEach(b => b.onclick = () => openSealInspector(b.dataset.paySeal));
       m.querySelectorAll('[data-pay-timer]').forEach(b => b.onclick = () => {
         const o = window._payList.find(x => x.id === b.dataset.payTimer);
         if (o) openSetTimerModal(o, () => payoutsPanel(false));

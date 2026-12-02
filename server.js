@@ -116,16 +116,17 @@ const signWithRing = payload => {
   const k = CFG.SEAL_SIGNATURES[crypto.randomInt(CFG.SEAL_SIGNATURES.length)];
   return crypto.createHmac('sha256', CFG.APP_SECRET + ':' + k).update(payload).digest('hex');
 };
-const verifyWithRing = (payload, sig) => {
-  if (!sealKeysConfigured() || typeof sig !== 'string' || !/^[a-f0-9]{64}$/.test(sig)) return false;
+const findRingSlot = (payload, sig) => {
+  if (!sealKeysConfigured() || typeof sig !== 'string' || !/^[a-f0-9]{64}$/.test(sig)) return 0;
   const sigBuf = Buffer.from(sig);
-  let matched = 0;
-  for (const k of CFG.SEAL_SIGNATURES) {
-    const cand = Buffer.from(crypto.createHmac('sha256', CFG.APP_SECRET + ':' + k).update(payload).digest('hex'));
-    if (cand.length === sigBuf.length && crypto.timingSafeEqual(cand, sigBuf)) matched = 1;
+  let slot = 0;
+  for (let i = 0; i < CFG.SEAL_SIGNATURES.length; i++) {
+    const cand = Buffer.from(crypto.createHmac('sha256', CFG.APP_SECRET + ':' + CFG.SEAL_SIGNATURES[i]).update(payload).digest('hex'));
+    if (cand.length === sigBuf.length && crypto.timingSafeEqual(cand, sigBuf)) slot = i + 1;
   }
-  return matched === 1;
+  return slot; // 1..N if matched, 0 if invalid (never exposes the secret key string itself)
 };
+const verifyWithRing = (payload, sig) => findRingSlot(payload, sig) > 0;
 const ledgerPayload = (prevSig, userId, orderId, type, amt, createdAt) =>
   `ledger-v2:${prevSig || 'GENESIS'}:${userId}:${orderId || 0}:${type}:${amt}:${createdAt}`;
 const buyOrderPayload = (pid, userId, inr, usdtMicro, createdAt) =>
@@ -885,6 +886,62 @@ A.post('/orders/:id/status', (req, res) => {
   if (r.err) return res.status(r.code).json({ error: r.err });
   pushUser(r.order.user_id, { type: 'order', order: item(r.order) }); pushAdmins({ type: 'admin_sync', orderId: r.order.public_id });
   res.json({ order: orderView(r.order) });
+});
+A.get('/orders/:id/seal', (req, res) => {
+  const pid = String(req.params.id).toUpperCase();
+  const o = S('SELECT * FROM orders WHERE public_id=?').get(pid);
+  if (!o) return res.status(404).json({ error: 'Order not found.' });
+  const u = S('SELECT uid FROM users WHERE id=?').get(o.user_id);
+  const integrity = verifyOrderIntegrity(o);
+  const ordPayload = orderPayloadOf(o);
+  const ordSlot = findRingSlot(ordPayload, o.order_sig);
+  const rows = S('SELECT l.*, ord.public_id AS order_pid, ord.type AS order_type FROM ledger l LEFT JOIN orders ord ON ord.id=l.order_id WHERE l.user_id=? ORDER BY l.id ASC').all(o.user_id);
+  let prevSig = null, runningMicro = 0;
+  const chain = rows.map((r, idx) => {
+    const lPay = ledgerPayload(prevSig, r.user_id, r.order_id, r.type, r.usdt_micro, r.created_at);
+    const slot = findRingSlot(lPay, r.sig);
+    let buyOrderValid = null;
+    if (r.type === 'buy_credit' && r.order_id) {
+      const bo = S('SELECT * FROM orders WHERE id=?').get(r.order_id);
+      buyOrderValid = !!(bo && bo.type === 'buy' && bo.user_id === o.user_id && bo.usdt_micro === r.usdt_micro && verifyWithRing(orderPayloadOf(bo), bo.order_sig));
+    }
+    runningMicro += r.usdt_micro;
+    const step = {
+      step: idx + 1,
+      type: r.type,
+      orderId: r.order_pid || null,
+      isThisOrder: r.order_id === o.id,
+      usdt: usdt(r.usdt_micro),
+      runningBalance: usdt(runningMicro),
+      prevSig: prevSig || 'GENESIS',
+      payload: lPay,
+      sig: r.sig || null,
+      valid: slot > 0 && (buyOrderValid === null || buyOrderValid),
+      ringSlot: slot || null,
+      buyOrderValid,
+      at: r.created_at,
+    };
+    prevSig = r.sig;
+    return step;
+  });
+  res.json({
+    orderId: o.public_id,
+    kind: o.type,
+    userUid: u ? u.uid : String(o.user_id),
+    ringSize: CFG.SEAL_SIGNATURES.length,
+    sealKeysConfigured: sealKeysConfigured(),
+    overallOk: integrity.ok,
+    tamper: !!integrity.tamper,
+    reason: integrity.ok ? null : integrity.reason,
+    orderSeal: {
+      payload: ordPayload,
+      sig: o.order_sig || null,
+      valid: ordSlot > 0,
+      ringSlot: ordSlot || null,
+    },
+    ledgerChain: chain,
+    finalBalanceUsdt: usdt(runningMicro),
+  });
 });
 A.post('/orders/:id/timer', (req, res) => {
   const pid = String(req.params.id).toUpperCase(), o = S('SELECT * FROM orders WHERE public_id=?').get(pid);
