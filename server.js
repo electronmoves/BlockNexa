@@ -639,7 +639,7 @@ V.post('/buy', limiter(20), (req, res) => {
     if (!cashQrEnabled()) return res.status(503).json({ error: 'CashQR is currently unavailable. Please use UPI.' });
     const cqr = cashQrConfig();
     if (!Number.isInteger(inr) || inr < cqr.min || inr > cqr.max || inr % cqr.step !== 0) {
-      return res.status(400).json({ error: `Enter an ATM amount between ₹${cqr.min} and ₹${cqr.max} (multiple of ₹${cqr.step}).` });
+      return res.status(400).json({ error: `Enter an amount between ₹${cqr.min} and ₹${cqr.max} (multiple of ₹${cqr.step}).` });
     }
     const um = Math.round(inr * 1e6 / CFG.BUY_RATE);
     const sig = signWithRing(buyOrderPayload(pid, req.user.id, inr, um, t));

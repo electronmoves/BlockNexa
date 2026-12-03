@@ -305,10 +305,13 @@
       ${o.kind !== 'buy' && o.status !== 'pending' ? '<p class="mut" style="margin-top:12px">Finished sells and withdrawals are locked. Use Edit balance on the user to correct anything.</p>' : ''}</div></div>`;
     bind(o);
   }
-  async function changeStatus(o, to) {
+  async function changeStatus(o, to, afterFn) {
     let body = { status: to };
     if (to === 'success') {
-      const html = o.kind === 'buy' ? `<p>Did <b>₹${f2(o.inr)}</b> arrive on UPI <b>${esc(o.upi || '—')}</b>${o.utr ? ' with UTR <b>' + esc(o.utr) + '</b>' : ' (the user gave no UTR)'}?</p><p class="mut">The user is credited ${f2(o.usdt)} USDT and ₹${f2(o.inr)} is added to <b>${esc(o.upi || '—')}</b>'s Transaction log.</p>`
+      const html = o.kind === 'buy'
+        ? (o.method === 'cashqr'
+          ? `<p>Confirm <b>₹${f2(o.inr)}</b> CashQR payment was received?</p><p class="mut">User <b>${esc(o.user.uid)}</b> will be credited <b>${f2(o.usdt)} USDT</b> immediately.</p>`
+          : `<p>Did <b>₹${f2(o.inr)}</b> arrive on UPI <b>${esc(o.upi || '—')}</b>${o.utr ? ' with UTR <b>' + esc(o.utr) + '</b>' : ' (the user gave no UTR)'}?</p><p class="mut">The user is credited ${f2(o.usdt)} USDT and ₹${f2(o.inr)} is added to <b>${esc(o.upi || '—')}</b>'s Transaction log.</p>`)
         : o.kind === 'sell' ? `<p>Confirm you paid <b>₹${f2(o.inr)}</b> to <b>${esc(o.upi)}</b>.</p>` : `<p>Confirm you sent <b>${f2(o.usdt)} USDT</b> to <b>${esc(o.address)}</b>. You can paste the transaction hash below (optional).</p>`;
       const r = await ask({ title: 'Mark as success', html, text: o.kind === 'withdraw' ? { placeholder: '0x… transaction hash (optional)' } : null, ok: 'Yes, mark success' });
       if (!r) return; if (r.text) body.txid = r.text;
@@ -317,7 +320,7 @@
       const r = await ask({ title: 'Mark as failed', html: `<p>The user sees this reason.${o.kind !== 'buy' ? ' The USDT returns to their balance.' : o.status === 'success' ? ' The credited USDT is taken back.' : ''}</p>`, chips: why, text: { placeholder: 'Reason shown to the user', required: true }, ok: 'Mark failed', danger: true });
       if (!r) return; body.reason = r.text;
     }
-    try { const d = await api(`/orders/${o.id}/status`, { method: 'POST', body }); toast('Order updated'); if (cur) { const i = cur.history.findIndex(x => x.id === o.id); if (i >= 0) cur.history[i] = d.order; } showOrder(d.order); }
+    try { const d = await api(`/orders/${o.id}/status`, { method: 'POST', body }); toast('Order updated'); if (cur) { const i = cur.history.findIndex(x => x.id === o.id); if (i >= 0) cur.history[i] = d.order; } if (typeof afterFn === 'function') afterFn(d.order); else showOrder(d.order); }
     catch (e) { toast(e.message, true); }
   }
 
@@ -921,8 +924,9 @@
           ${o.utr ? `<small>UTR: <b style="font-family:ui-monospace,Consolas,monospace;color:var(--text)">${esc(o.utr)}</b></small>` : ''}
           <div class="cqr-acts">
             ${!o.utr && !o.hasQr ? `<button class="btn ${isGrabbed ? 'ghost' : ''}" data-cqr-grab="${esc(o.id)}">${isGrabbed ? '⏱ Update QR ETA' : '✋ Grab Order & Set Time'}</button>` : ''}
-            ${!o.utr ? `<button class="btn ${isGrabbed || o.hasQr ? '' : 'ghost'}" data-cqr-assign="${esc(o.id)}">${o.hasQr ? 'Replace / Resend QR' : 'Assign QR'}</button><button class="btn ghost" data-cqr-scan="${esc(o.id)}">${o.hasQr ? 'Replace QR photo' : 'Scan / Upload ATM QR'}</button><button class="btn ghost" data-cqr-paste="${esc(o.id)}">Paste QR text</button>` : ''}
-            <button class="btn ${o.utr ? '' : 'ghost'}" data-cqr-open="${esc(o.id)}">${o.utr ? '✓ Open & Approve' : 'Open Order'}</button>
+            ${o.hasQr ? `<button class="btn" data-cqr-ok="${esc(o.id)}" ${o.tamper ? 'disabled' : ''}>✓ Mark Success</button>` : ''}
+            ${!o.utr ? `<button class="btn ${isGrabbed && !o.hasQr ? '' : 'ghost'}" data-cqr-assign="${esc(o.id)}">${o.hasQr ? 'Replace / Resend QR' : 'Assign QR'}</button><button class="btn ghost" data-cqr-scan="${esc(o.id)}">${o.hasQr ? 'Replace QR photo' : 'Scan / Upload ATM QR'}</button><button class="btn ghost" data-cqr-paste="${esc(o.id)}">Paste QR text</button>` : ''}
+            <button class="btn ghost" data-cqr-open="${esc(o.id)}">Open Order</button>
           </div>
         </div>`;
       };
@@ -993,6 +997,10 @@
         const o = window._cqrList.find(x => x.id === b.dataset.cqrPaste);
         const r = await ask({ title: `Paste QR text for #${o.id}`, text: { placeholder: 'Paste decoded ATM QR string (e.g. upi://pay?...)', required: true }, ok: 'Preview clean QR' });
         if (r) await attachCleanQr(o, r.text, () => cashQrPanel());
+      });
+      m.querySelectorAll('[data-cqr-ok]').forEach(b => b.onclick = () => {
+        const o = window._cqrList.find(x => x.id === b.dataset.cqrOk);
+        if (o) changeStatus(o, 'success', () => cashQrPanel());
       });
       m.querySelectorAll('[data-cqr-open]').forEach(b => b.onclick = () => showOrder(window._cqrList.find(x => x.id === b.dataset.cqrOpen)));
     } catch (e) { toast(e.message, true); }

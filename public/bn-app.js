@@ -301,8 +301,8 @@
     if (x.status === 'failed') return { cls: 'fail', label: 'Failed', isProc: false };
     if (x.kind === 'buy' && x.method === 'cashqr' && !x.utr) {
       if (x.hasQr && (!x.qrExpiresAt || x.qrExpiresAt > Date.now())) return { cls: 'ok', label: 'QR Ready', isProc: false };
-      if (x.grabbedAt || x.timerEndsAt) return { cls: 'proc', label: 'Order Grabbed', isProc: true };
-      return { cls: 'pend', label: 'In Queue', isProc: false };
+      if (x.grabbedAt || x.timerEndsAt) return { cls: 'proc', label: 'Preparing QR', isProc: true };
+      return { cls: 'pend', label: 'Requested', isProc: false };
     }
     const isProc = !!(x.timerEndsAt || x.payoutState === 'broadcasted' || (x.kind === 'buy' && x.utr));
     return isProc ? { cls: 'proc', label: 'Processing', isProc: true } : { cls: 'pend', label: 'Pending', isProc: false };
@@ -319,10 +319,10 @@
       if (x.status === 'pending' && !x.utr) {
         if (x.method === 'cashqr') {
           detail = x.hasQr && (!x.qrExpiresAt || x.qrExpiresAt > Date.now())
-            ? `₹${fmt(x.inr)} · CashQR Ready — Tap to Scan &amp; Pay`
+            ? `₹${fmt(x.inr)} · CashQR ready — tap to scan &amp; pay`
             : (x.grabbedAt || x.timerEndsAt)
-              ? `₹${fmt(x.inr)} · Operator preparing your CashQR`
-              : `₹${fmt(x.inr)} · CashQR · Waiting for operator to grab`;
+              ? `₹${fmt(x.inr)} · Preparing your CashQR`
+              : `₹${fmt(x.inr)} · CashQR · Request received`;
         } else {
           const expSpan = x.expiresAt ? ` · <span data-buy-left="${x.expiresAt}" style="color:var(--success);font-weight:700">${fmtClock(x.expiresAt)} left</span>` : '';
           detail = `₹${fmt(x.inr)} · Tap for QR &amp; UTR${expSpan}`;
@@ -348,19 +348,23 @@
     if (!active.length) return '';
     return active.map(o => {
       const isGrabbed = o.method === 'cashqr' && !o.hasQr && (o.grabbedAt || o.timerEndsAt);
+      const qrActive = o.method === 'cashqr' && o.hasQr && (!o.qrExpiresAt || o.qrExpiresAt > Date.now());
       const subText = o.method === 'cashqr'
-        ? (o.hasQr && (!o.qrExpiresAt || o.qrExpiresAt > Date.now())
-          ? '⚡ Your CashQR is ready — scan &amp; submit UTR now'
+        ? (qrActive
+          ? '⚡ Your CashQR is ready — tap to scan &amp; pay'
           : isGrabbed
-            ? `● Operator grabbed your order — preparing CashQR${o.timerEndsAt ? ` (<span data-ends="${o.timerEndsAt}">${fmtLeft(o.timerEndsAt)}</span>)` : ''}`
-            : 'Waiting in CashQR queue — tap to view live status')
+            ? `● Preparing your CashQR${o.timerEndsAt ? ` (<span data-ends="${o.timerEndsAt}">${fmtLeft(o.timerEndsAt)}</span>)` : ''}`
+            : 'Request received — tap to view live status')
         : `Scan QR or submit your 12-digit UTR${o.expiresAt ? ` · <span data-buy-left="${o.expiresAt}" style="color:var(--success);font-weight:700">${fmtClock(o.expiresAt)} left</span>` : ''}`;
+      const btnText = o.method === 'cashqr'
+        ? (qrActive ? 'Scan &amp; Pay →' : 'View Order →')
+        : 'View QR &amp; Submit UTR →';
       return `<div class="resume-card" style="${isGrabbed ? 'border-color:rgba(56,189,248,.6);background:linear-gradient(135deg,rgba(56,189,248,.2),rgba(17,28,46,.95))' : ''}">
         <div>
           <b>Active ${o.method === 'cashqr' ? 'CashQR' : 'Buy'} Order #${esc(o.id)} · ₹${fmt(o.inr)} (${fmt(o.usdt)} USDT)</b>
           <small>${subText}</small>
         </div>
-        <a class="resume-btn" href="#/order/${esc(o.id)}">${o.method === 'cashqr' && !o.hasQr ? 'View Live Status →' : 'View QR &amp; Submit UTR →'}</a>
+        <a class="resume-btn" href="#/order/${esc(o.id)}">${btnText}</a>
       </div>`;
     }).join('');
   }
@@ -499,7 +503,7 @@
         if (method === 'cashqr') {
           if (rt.cashQrEnabled === false) { buy._syncCashQr(); return; }
           if (!Number.isInteger(v) || v < cMin || v > cMax || v % cStep !== 0) return err.textContent = `Enter an amount between ₹${fmt(cMin, 0)} and ₹${fmt(cMax, 0)} (multiple of ₹${fmt(cStep, 0)}).`;
-          if (!await ask({ title: 'Confirm CashQR order', rows: [['Method', 'CashQR'], ['You pay', '₹' + fmt(v)], ['You receive', fmt(v / rt.buy, 4) + ' USDT'], ['Rate', '₹' + rt.buy + ' per USDT']], note: 'No auto-cancel timeout while waiting. As soon as an operator grabs your order, your screen updates live with an arrival timer and QR.', ok: 'Request CashQR' })) return;
+          if (!await ask({ title: 'Confirm CashQR order', rows: [['Method', 'CashQR'], ['You pay', '₹' + fmt(v)], ['You receive', fmt(v / rt.buy, 4) + ' USDT'], ['Rate', '₹' + rt.buy + ' per USDT']], note: 'Your payment QR will appear on the next screen shortly. Scan and pay the exact amount to receive your USDT.', ok: 'Request CashQR' })) return;
           if (rt.buySellEnabled === false) { renderBuyForm(true); return; }
           e.target.disabled = true;
           try { activeTradeSync = null; const created = await api().buyCreate(v, 'cashqr'); location.hash = '#/order/' + created.id; } catch (x) { err.textContent = msg(x); e.target.disabled = false; }
@@ -556,7 +560,7 @@
       cur = ord;
       if (cur.kind === 'buy' && cur.method === 'cashqr' && cur.status === 'pending' && !cur.utr) {
         if (cur.hasQr && !wasQr) toast('⚡ Your CashQR is ready — scan & pay now!');
-        else if ((cur.grabbedAt || cur.timerEndsAt) && !wasGrabbed) toast('✓ Operator grabbed your order — preparing your CashQR!');
+        else if ((cur.grabbedAt || cur.timerEndsAt) && !wasGrabbed) toast('✓ Preparing your CashQR now!');
       }
       paintOrder();
     };
@@ -600,19 +604,19 @@
       stopTimers();
       const backHref = `#/history/${cur.kind}`;
 
-      // 1) Active Unpaid CashQR Buy Order (3 Distinct Visual Stages: 1. Queued [Amber] -> 2. Grabbed & Preparing QR [Cyan-Emerald] -> 3. QR Ready [Emerald])
+      // 1) Active CashQR Buy Order (3 Distinct Visual Stages: 1. Requested [Amber] -> 2. Preparing QR [Cyan-Emerald] -> 3. Scan & Pay [Emerald], no UTR needed)
       if (cur.kind === 'buy' && cur.status === 'pending' && !cur.utr && cur.method === 'cashqr') {
         if (!cur.hasQr) {
           const isGrabbed = !!(cur.grabbedAt || cur.timerEndsAt);
           if (!isGrabbed) {
             screen(root, `Order #${esc(cur.id)}`, `<div class="card center">
-              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut">CashQR · Waiting in Queue</span>${badgeHtml(cur)}</div>
-              <div class="steps three"><span class="st wait">1. In Queue</span><span class="st">2. Getting QR</span><span class="st">3. Scan &amp; Pay</span></div>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut">CashQR · Order Placed</span>${badgeHtml(cur)}</div>
+              <div class="steps three"><span class="st wait">1. Requested</span><span class="st">2. Preparing QR</span><span class="st">3. Scan &amp; Pay</span></div>
               <div class="cqr-hero queued">
                 <div class="cqr-wait-orb" aria-hidden="true">${icon('clock')}</div>
-                <h3 style="font:700 18.5px var(--display);color:#FDE68A">Request Sent — Waiting for Operator</h3>
-                <p class="mut" style="margin-top:6px;color:#E2E8F0">Your <b>₹${fmt(cur.inr)}</b> CashQR order is in the live queue. As soon as an operator grabs your order, this screen will transform live with your QR arrival countdown.</p>
-                <div class="note" style="margin-top:12px;background:rgba(11,18,32,.55);border-color:rgba(251,191,36,.3);color:#FDE68A">No auto-cancel timer — stay here or come back anytime.</div>
+                <h3 style="font:700 18.5px var(--display);color:#FDE68A">Request Received</h3>
+                <p class="mut" style="margin-top:6px;color:#E2E8F0">Your <b>₹${fmt(cur.inr)}</b> CashQR request is in queue. Your payment QR will appear right here shortly.</p>
+                <div class="note" style="margin-top:12px;background:rgba(11,18,32,.55);border-color:rgba(251,191,36,.3);color:#FDE68A">Stay on this page — your screen updates automatically.</div>
               </div>
               <p class="err" id="err" role="alert"></p>
               ${detailsKvHtml(cur)}
@@ -627,12 +631,12 @@
 
           const eta = cur.timerEndsAt || 0;
           screen(root, `Order #${esc(cur.id)}`, `<div class="card center">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut" style="color:#7DD3FC;font-weight:600">CashQR · Operator Active</span>${badgeHtml(cur)}</div>
-            <div class="steps three"><span class="st done">✓ 1. Grabbed</span><span class="st on">● 2. Getting QR</span><span class="st">3. Scan &amp; Pay</span></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut" style="color:#7DD3FC;font-weight:600">CashQR · In Progress</span>${badgeHtml(cur)}</div>
+            <div class="steps three"><span class="st done">✓ 1. Accepted</span><span class="st on">● 2. Preparing QR</span><span class="st">3. Scan &amp; Pay</span></div>
             <div class="cqr-hero grabbed">
               <div class="cqr-dual-spin" aria-hidden="true"></div>
-              <h3 style="font:700 19.5px var(--display);color:#E0F2FE">Operator Grabbed Your Order!</h3>
-              <p class="mut" style="margin-top:6px;color:#BAE6FD">Generating your <b>₹${fmt(cur.inr)}</b> ATM CashQR right now. Keep your payment app ready to scan!</p>
+              <h3 style="font:700 19.5px var(--display);color:#E0F2FE">Preparing Your CashQR!</h3>
+              <p class="mut" style="margin-top:6px;color:#BAE6FD">Generating your <b>₹${fmt(cur.inr)}</b> payment QR right now. Keep your UPI app ready to scan.</p>
               <div class="cqr-eta" id="cqrEtaBox">
                 <span>Estimated QR arrival</span>
                 <b id="cqrEtaClock">${eta > Date.now() ? fmtClock(eta) : 'Soon…'}</b>
@@ -648,7 +652,7 @@
               const left = Math.max(0, Math.ceil((eta - Date.now()) / 1000));
               if (left <= 0) {
                 clk.style.fontSize = '14px';
-                clk.textContent = 'Almost ready — sending QR…';
+                clk.textContent = 'Almost ready…';
               } else {
                 clk.style.fontSize = '21px';
                 clk.textContent = fmtClock(eta);
@@ -667,14 +671,14 @@
         const qr = `<img class="qr" id="cqrImg" src="/api/v2/buy/${esc(cur.id)}/qr.svg?t=${cur.qrExpiresAt || Date.now()}" alt="CashQR code">`;
         screen(root, `Order #${esc(cur.id)}`, `<div class="card center">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><span class="mut" style="color:var(--success);font-weight:700">CashQR · Ready to Scan</span>${badgeHtml(cur)}</div>
-          <div class="steps three"><span class="st done">✓ 1. Grabbed</span><span class="st done">✓ 2. QR Ready</span><span class="st on">● 3. Scan &amp; Pay</span></div>
+          <div class="steps three"><span class="st done">✓ 1. Accepted</span><span class="st done">✓ 2. QR Ready</span><span class="st on">● 3. Scan &amp; Pay</span></div>
           <div class="cqr-hero ready">
             ${qr}
-            <p class="mut" style="margin-top:10px;color:var(--text)">Scan this CashQR and pay exactly <b>₹${fmt(cur.inr)}</b></p>
-            <div class="note" id="cqrTimer" style="margin-top:10px;background:rgba(11,18,32,.6);color:var(--text)">QR scan window: <b>${fmtClock(exp)}</b></div>
+            <p class="mut" style="margin-top:10px;color:var(--text)">Scan with any UPI app and pay <b>₹${fmt(cur.inr)}</b></p>
+            <div class="note" id="cqrTimer" style="margin-top:10px;background:rgba(11,18,32,.6);color:var(--text)">Valid for: <b>${fmtClock(exp)}</b></div>
           </div>
-          <label class="field" style="margin-top:14px"><input id="utr" class="sm" inputmode="numeric" maxlength="12" placeholder="12-digit UTR / reference after paying" aria-label="UTR"></label>
-          <p class="err" id="err" role="alert"></p><button class="btn" id="paid">Submit UTR · I have paid</button>
+          <div class="note" style="margin-top:12px">Once paid, your <b>${fmt(cur.usdt, 4)} USDT</b> will be credited shortly.</div>
+          <p class="err" id="err" role="alert"></p>
           ${detailsKvHtml(cur)}
         </div>`, backHref);
         wireDetailCopies(cur);
@@ -683,10 +687,10 @@
           const left = Math.max(0, Math.ceil((exp - Date.now()) / 1000));
           if (left <= 0) {
             clearInterval(tickIv);
-            box.innerHTML = '<b style="color:#FBBF24">1-min QR scan window ended — stay on this page while operator sends a fresh QR</b>';
+            box.innerHTML = '<b style="color:#FBBF24">QR expired — already paid? Your USDT will be credited shortly. Otherwise, a fresh QR will appear here.</b>';
             const img = $('#cqrImg', root); if (img) img.style.opacity = '0.18';
           } else {
-            box.innerHTML = `QR scan window: <b style="color:var(--${left <= 15 ? 'error' : 'success'})">${fmtClock(exp)}</b>`;
+            box.innerHTML = `Valid for: <b style="color:var(--${left <= 15 ? 'error' : 'success'})">${fmtClock(exp)}</b>`;
           }
         };
         tickIv = setInterval(tick, 1000); tick();
@@ -694,14 +698,6 @@
           if (document.hidden) return;
           try { const s = await api().order(cur.id); if (orderKeySig(s) !== orderKeySig(cur)) activeOrderHook(s); } catch {}
         }, 2500);
-        $('#utr', root).oninput = e => e.target.value = e.target.value.replace(/\D/g, '');
-        $('#paid', root).onclick = async e => {
-          const u = $('#utr', root).value, err = $('#err', root);
-          if (!/^\d{12}$/.test(u)) return err.textContent = 'Enter the 12-digit UTR / reference number from your payment app.';
-          e.target.disabled = true;
-          try { const r = await api().buyPaid(cur.id, u); cur = r.order || await api().order(cur.id); toast('UTR submitted — now Processing'); paintOrder(); }
-          catch (x) { err.textContent = msg(x); e.target.disabled = false; }
-        };
         return;
       }
 
