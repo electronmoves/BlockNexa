@@ -392,11 +392,10 @@
           <div class="rt"><b class="flash">₹${+rt.sell}</b><small>per USDT</small></div></a>
       </section><section>
         <h3 class="sec">Records &amp; community</h3>
-        <div class="tiles">${tile('buy', 'buy', 'g', 'Buy history', 'INR → USDT')}${tile('sell', 'sell', 'b', 'Sell history', 'USDT → INR')}${tile('withdraw', 'wd', 'l', 'Withdrawals', 'USDT → wallet')}<button type="button" class="tile lk tn-t" id="commBtn"><span class="rico t">${icon('users')}</span><b>Join community</b><small>Coming soon</small></button></div>
+        <div class="tiles">${tile('buy', 'buy', 'g', 'Buy history', 'INR → USDT')}${tile('sell', 'sell', 'b', 'Sell history', 'USDT → INR')}${tile('withdraw', 'wd', 'l', 'Withdrawals', 'USDT → wallet')}<a class="tile lk tn-t" href="${esc(tg(cfg.COMMUNITY_TELEGRAM))}" target="_blank" rel="noopener"><span class="rico t">${icon('users')}</span><b>Join community</b><small>Telegram</small></a></div>
         <h3 class="sec">Recent activity</h3><div>${rec.length ? rec.map(row).join('') : '<p class="empty">No activity yet.</p>'}</div>
         <a class="row lk tn-t" href="#/support" style="margin-top:0"><span class="rico t">${icon('help')}</span><div class="rmid"><b>Need help?</b><small>Contact support</small></div></a>
       </section></div></div>`;
-    $('#commBtn', root).onclick = communitySoonAlert;
     if (rt.buySellEnabled === false) {
       root.querySelectorAll('a[href="#/buy"], a[href="#/sell"], a[href="#/withdraw"]').forEach(a => a.onclick = e => { e.preventDefault(); buySellOffAlert(rt.buySellReason); });
     }
@@ -413,7 +412,6 @@
     paintHome(root, await api().home());
   }
   const buySellOffAlert = r => ask({ title: 'Service Unavailable', note: r || "Buy, Sell & Withdrawal services are currently disabled. We'll notify you.", ok: 'OK', cancel: '', tone: 'danger', icon: 'warn' });
-  const communitySoonAlert = () => ask({ title: 'Community Arriving Soon', note: 'Our official BlockNexa community channel is launching soon. Stay tuned!', ok: 'Got it', cancel: '', tone: 'info', icon: 'users' });
   const cancelOpenModal = () => { const mno = $('#mno'); if (mno) mno.click(); };
 
   function renderDisabledScreen(root, title, reason) {
@@ -931,17 +929,15 @@
     screen(root, 'Contact support', `<div class="card"><p class="mut">Tell us what happened and share your order or request ID (for example #A7K2M9) so we can find it quickly.</p>
       <a class="btn tg" href="${esc(tg(cfg.SUPPORT_TELEGRAM))}" target="_blank" rel="noopener">${icon('send')}Chat on Telegram</a>
       <a class="btn ghost" href="mailto:${esc(cfg.SUPPORT_EMAIL)}">${icon('mail')}${esc(cfg.SUPPORT_EMAIL)}</a>
-      <button type="button" class="btn ghost" id="commBtn">${icon('users')}Join our community</button></div>`);
-    $('#commBtn', root).onclick = communitySoonAlert;
+      <a class="btn ghost" href="${esc(tg(cfg.COMMUNITY_TELEGRAM))}" target="_blank" rel="noopener">${icon('users')}Join our community</a></div>`);
   }
   function account(root) {
     const u = BN.app.user();
     screen(root, 'Account', `<div class="card"><div class="kv" style="margin-top:0"><div><span>Account</span><b>${esc(u.email || u.phone || '')}</b></div><div><span>User ID</span><b>${esc(u.uid)}</b></div></div>
       <a class="btn ghost" href="#/password">${icon('lock')}${u.hasPassword ? 'Change password' : 'Set a password'}</a>
       <a class="btn ghost" href="#/support">${icon('help')}Contact support</a>
-      <button type="button" class="btn ghost" id="commBtn">${icon('users')}Join our community</button>
+      <a class="btn ghost" href="${esc(tg(cfg.COMMUNITY_TELEGRAM))}" target="_blank" rel="noopener">${icon('users')}Join our community</a>
       <button class="btn danger" id="out">${icon('logout')}Log out</button></div>`);
-    $('#commBtn', root).onclick = communitySoonAlert;
     $('#out', root).onclick = () => BN.app.logout();
   }
   function password(root, arg) {
