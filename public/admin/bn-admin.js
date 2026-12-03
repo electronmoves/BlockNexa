@@ -936,15 +936,15 @@
               <button class="btn ghost" id="cqrRefresh">Refresh</button>
             </div>
           </div>
-          <form class="cqr-box" id="cqrLimitsForm" style="border-color:var(--border)">
+          <form class="cqr-box" id="cqrLimitsForm" novalidate style="border-color:var(--border)">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
               <b>CashQR Amount Limits (Live on User Buy Screen)</b>
               <small class="mut">Currently ₹${lim.min.toLocaleString('en-IN')} – ₹${lim.max.toLocaleString('en-IN')} (step ₹${lim.step.toLocaleString('en-IN')})</small>
             </div>
             <div class="cqr-lims">
-              <div><label class="mut" for="cqrMinInr">Min Amount (₹)</label><input id="cqrMinInr" type="number" min="100" step="100" value="${lim.min}" style="margin-top:4px;padding:9px 11px"></div>
-              <div><label class="mut" for="cqrMaxInr">Max Amount (₹)</label><input id="cqrMaxInr" type="number" min="100" step="100" value="${lim.max}" style="margin-top:4px;padding:9px 11px"></div>
-              <div><label class="mut" for="cqrStepInr">Step Multiple (₹)</label><input id="cqrStepInr" type="number" min="1" step="50" value="${lim.step}" style="margin-top:4px;padding:9px 11px"></div>
+              <div><label class="mut" for="cqrMinInr">Min Amount (₹)</label><input id="cqrMinInr" type="number" inputmode="numeric" min="100" step="1" value="${lim.min}" style="margin-top:4px;padding:9px 11px"></div>
+              <div><label class="mut" for="cqrMaxInr">Max Amount (₹)</label><input id="cqrMaxInr" type="number" inputmode="numeric" min="100" step="1" value="${lim.max}" style="margin-top:4px;padding:9px 11px"></div>
+              <div><label class="mut" for="cqrStepInr">Step Multiple (₹)</label><input id="cqrStepInr" type="number" inputmode="numeric" min="1" step="1" value="${lim.step}" style="margin-top:4px;padding:9px 11px"></div>
             </div>
             <div><button class="btn" type="submit" style="padding:9px 16px;font-size:13px">Save CashQR Limits</button></div>
           </form>
