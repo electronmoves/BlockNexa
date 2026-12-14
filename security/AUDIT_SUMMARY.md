@@ -1,36 +1,29 @@
-# BlockNexa — vibe-check Security Audit Summary
+# BlockNexa — Comprehensive Security Audit & Remediation Summary
 
-Date: 2026-11-26
+Date: 2026-12-14
 
-## Results Across All 17 Categories
+## Unified Remediation of External Audit (`BN-01`–`BN-20`) & Internal Deep Audit
 
-| # | Category | Before | After | Key Protections & Fixes Applied |
-|---|----------|--------|-------|---------------------------------|
-| 1 | `SECRETS_EXPOSURE` | MEDIUM | **PASS** | `.env` & `*.db` gitignored and verified absent from git history; added `.env.example` with placeholders; disabled placeholder UPIs and raw admin-key logging in production; enforced `dotfiles: 'deny'` & `index: false` on static serving. |
-| 2 | `DATABASE_ACCESS` | LOW | **PASS** | Local embedded SQLite (`better-sqlite3`, WAL + `foreign_keys = ON`), never exposed publicly; hardened `DATA_DIR` (`0o700`) and `blocknexa.db` (`0o600`) file permissions. |
-| 3 | `AUTH_MIDDLEWARE` | LOW | **PASS** | `requireAuth` runs before all protected `/api/v2` routes (`401`); `adminAuth` runs before all `/api/admin` routes (`401` missing / `403` invalid); replaced URL `?key=` SSE auth with single-use 30s `POST /api/admin/events-ticket` tickets so `ADMIN_KEY` never appears in URLs. |
-| 4 | `ACCESS_CONTROL` (IDOR) | PASS | **PASS** | Every user order endpoint (`/buy/:id`, `/buy/:id/paid`, `/buy/:id/qr.svg`, `/history/:type`) enforces `WHERE user_id = req.user.id` separately from session authentication. |
-| 5 | `FRONTEND_SECRETS` | PASS | **PASS** | Zero secrets or private keys in `public/`; zero `.js.map` source maps served (`404`). |
-| 6 | `SSRF` | PASS | **PASS** | Zero user-supplied URL fetching; Google JWKS URL is server-configured only. |
-| 7 | `CSRF` | HIGH | **PASS** | `SameSite=Lax` + `HttpOnly` + automatic `Secure` flag behind HTTPS reverse proxies (`x-forwarded-proto` / `RENDER` / `NODE_ENV=production`) on both `bn_session` and `bn_admin_gate`, plus strict `sameOriginCheck` (`Origin` / `Referer` / `Sec-Fetch-Site`) middleware blocking cross-site `POST`/`PUT`/`PATCH`/`DELETE` (`403`). |
-| 8 | `SECURITY_HEADERS` | HIGH | **PASS** | Global middleware sets strict `Content-Security-Policy` (`default-src 'self'`, `script-src 'self' https://accounts.google.com` with no `'unsafe-inline'` or `'unsafe-eval'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`, `frame-ancestors 'none'`), `Strict-Transport-Security: max-age=31536000; includeSubDomains`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and `308` HTTP→HTTPS redirect in production. |
-| 9 | `CORS` | PASS | **PASS** | No wildcard `*`, no reflected `Origin`, no `null` origin; cross-origin `OPTIONS` preflights rejected with `403`. |
-| 10 | `RATE_LIMITING` | MEDIUM | **PASS** | Fixed `trust proxy` from spoofable boolean `true` to numeric hop count (`1`); keyed `limiter()` by route pattern (`req.baseUrl + req.route.path`) with capped map size (`10,000`); added per-IP failed password login lockout (`10` per 15 min → `429`) alongside per-phone lockout (`5` per 15 min → `429`) and OTP/admin key lockouts. |
-| 11 | `SQL_INJECTION` | PASS | **PASS** | 100% of user/admin SQL queries use parameterized `db.prepare(sql)` `?` placeholders. |
-| 12 | `XSS` | LOW | **PASS** | All dynamic user strings escaped via `esc(...)` / `textContent`; Admin QR SVG previews isolated inside `<img src="data:image/svg+xml;utf8,...">`; enforced by strict non-inline `script-src` CSP. |
-| 13 | `PAYMENT_WEBHOOKS` | N/A | **N/A** | No Stripe or automated webhooks (manual UTR & admin verification). |
-| 14 | `FILE_UPLOADS` | N/A | **N/A** | No server file uploads; ATM QR photos are decoded client-side in browser memory and only plain text (`<= 2000` chars, `10kb` JSON limit) reaches the API. |
-| 15 | `ERROR_HANDLING` | LOW | **PASS** | `x-powered-by` disabled; explicit `404` JSON handler and global error handler returning generic messages (`400` / `413` / `500`) without stack traces or file paths. |
-| 16 | `PASSWORD_HASHING` | PASS | **PASS** | `crypto.scrypt` with random 16-byte salt + 64-byte key + constant-time `crypto.timingSafeEqual` and dummy `scrypt` work for unknown accounts. |
-| 17 | `DEPENDENCIES` | LOW | **PASS** | Exact versions pinned in `package.json` (`13.0.3`, `1.6.52`, `5.3.0`, `1.5.4`, `2.26.22`); `package-lock.json` committed; `npm audit --omit=dev` reports **0 vulnerabilities**. |
-
-## Critical Issues Remaining
-
-None (`0` Critical, `0` High, `0` Medium, `0` Low open issues in codebase).
-
-## Manual Production Checklist (For Deployment / Render)
-
-- [ ] Set strong random values in Render Environment Variables for `ADMIN_KEY` (32+ chars), `APP_SECRET` (64-char hex), and `ADMIN_PATH` (custom secret path), and optionally `ADMIN_GATE_KEY` + `ADMIN_IPS`.
-- [ ] Set `DATA_DIR` to a persistent Render disk mount path so SQLite data persists across deploys.
-- [ ] Set `UPI_IDS` and `DEPOSIT_ADDRESS` to your production payment destinations.
-- [ ] Once deployed to HTTPS, run `python3 check.py https://<your-domain>` to confirm CDN/proxy headers match app headers end-to-end.
+| ID | Vulnerability / Finding | Severity | Status | Fix Implemented & Verified |
+|----|-------------------------|----------|--------|----------------------------|
+| `BN-01` | Withdrawal payout and refund state conflict | CRITICAL | **FIXED** | Unified atomic withdrawal state machine in `server.js` (`setStatus` & `/orders/:id/status`) strictly blocks (`409`) manual refunds and manual overrides whenever `payout_state` is `locked`, `signed`, `broadcasted`, or `confirmed`; Admin UI disables manual status buttons while blockchain payout is active. |
+| `BN-02` | Single administrator credential controls financial operations | CRITICAL | **FIXED** | Added `checkFinancialAuth` supporting an independent second `ADMIN_APPROVAL_KEY` and/or RFC 6238 `ADMIN_TOTP_SECRET` (Google Authenticator 2FA) — plus mandatory step-up secret re-entry on browser sessions — for balance edits, password resets, DB backups, payout/trade toggles, and high-value approvals/payouts. |
+| `BN-03` | Ledger truncation not detected by HMAC chain | HIGH | **FIXED** | Added `ledger_heads` table storing signed per-user sequence counts, last ledger row ID, last signature, and total micro-USDT (`ledger-head-v1`), plus cross-table `orders` ↔ `ledger` hold verification. Removed startup auto-resigning loop so tampered rows are never re-signed. |
+| `BN-04` | Manual Buy approval without payment reference safeguards | HIGH | **FIXED** | Manual UPI Buy approval without a user-submitted UTR now requires entering the 12-digit bank UTR (recorded atomically in `claimed_utrs`) or an explicit verification note (`approval_note`), plus WYSIWYS `expectedInr`/`expectedUsdt` checks; CashQR orders cannot be marked Success before QR assignment. |
+| `BN-05` | Manual transaction hash verification missing | HIGH | **FIXED** | Manual Withdrawal settlement requires a `0x` + 64-hex `txid`, enforces a `UNIQUE` index across all orders (`idx_orders_txid_uniq`), and verifies the BEP-20 `Transfer` event log on BNB Smart Chain (`verifyManualTxOnChain`: token contract, recipient, exact USDT amount, `status = 1`, and confirmation depth). |
+| `BN-06` | Hot wallet key exposure & blast-radius control | HIGH | **HARDENED** | Enforced per-withdrawal cap (`MAX_WITHDRAW_USDT`), per-user 24h cap (`MAX_USER_DAILY_WITHDRAW_USDT`), and cumulative 24h Hot Wallet circuit-breaker cap (`MAX_HOT_WALLET_DAILY_USDT`), plus automatic tamper lockdown (`payouts_enabled = 0`) so only a low-balance operational float is ever needed in `HOT_WALLET_PRIVATE_KEY`. |
+| `BN-07` | Missing seal keys do not consistently block financial operations | HIGH | **FIXED** | Made `/orders/:id/status`, `/buy`, `/sell`, `/withdraw`, `/cashqr/:id/qr`, and `/user/:uid/balance` strictly **fail-closed** whenever `SEAL_SIGNATURES` is missing or invalid; Admin UI disables all `Mark Success` buttons whenever `!o.sealOk`. |
+| `BN-08` | Unauthenticated payment metadata within order seals | HIGH | **FIXED** | Upgraded new Buy orders to `buy-seal-v3` (binding `pay_method` and merchant `upi` into `order_sig` while preserving `buy-seal-v2` verification for pre-existing orders) and added `meta_sig` (`buy-meta-v1`) authenticating `pay_method`, `upi`, `sha256(qr_payload)`, and `utr` across transitions. |
+| `BN-09` | No fresh authentication for withdrawals | HIGH | **FIXED** | `POST /api/v2/withdraw` requires fresh step-up account password verification (`checkPw`, with persistent 5-attempt lockout) or a fresh `< 10 min` login session for passwordless OAuth users (prompting them to set a password otherwise). |
+| `BN-10` | Mutable UTR and incomplete payment replay protection | HIGH | **FIXED** | Added append-only `claimed_utrs` registry seeded from all historical UTRs, blocked overwriting `utr` on pending orders (`AND utr IS NULL`), and rejected UTR calls on CashQR orders. |
+| `BN-11` | Incomplete blockchain payout crash recovery | MEDIUM | **FIXED** | Persists both `txid` and signed `payout_raw_tx` before broadcasting (`onSigned`), deterministically rebroadcasts dropped mempool txs (or safely unlocks when `nonce_used` / `reverted` proves `0` USDT moved), and unlocks orphaned preflight `locked` rows (`txid IS NULL`) at startup. |
+| `BN-12` | CashQR destination and amount validation missing | MEDIUM | **FIXED** | Added `validateCashQrPayload` parsing `upi://pay?...` and BharatQR/EMVCo TLV (`000201...`), rejecting non-payment URLs/text and enforcing exact rupee amount match (`am` / tag `54` === `order.inr`). |
+| `BN-13` | Long-lived renewable user sessions | MEDIUM | **FIXED** | Reduced default sliding session window to `14` days with a hard non-renewable `MAX_SESSION_DAYS` (`30d`) ceiling, capped active sessions to `10` per user, downgraded forgot-password OTP sessions after one password change, and added `; Secure` on logout cookie deletion. |
+| `BN-14` | Admin secret exposure in `sessionStorage` and URLs | MEDIUM | **FIXED** | Removed `sessionStorage` admin key storage and removed `?key=` query auth on `/api/admin/events`; Admin Panel now uses short-lived (2h, 8h max) `HttpOnly; SameSite=Strict` `bn_admin_sess` cookies + in-memory `x-admin-csrf` headers + single-use 30s SSE tickets. |
+| `BN-15` | Insufficient blockchain confirmation policy | MEDIUM | **FIXED** | Raised default BSC finality requirement from `1` block to `3` confirmations (`BSC_CONFIRMATIONS=3`) across both `sendUsdt` and `verifyTxOnChain` / `verifyManualTxOnChain`. |
+| `BN-16` | In-memory rate-limiting & DoS weaknesses | MEDIUM | **FIXED** | Added persistent SQLite `rate_locks` table (surviving restarts, bounded to 20k rows), added per-IP rate limits on all `GET` endpoints (including `/buy/:id/qr.svg`), capped concurrent SSE streams (`5`/user, `15`/admin) with immediate socket termination on account deactivation, and memoized `makeOrderViewer()` per request to eliminate $O(N^2)$ HMAC freezes. |
+| `BN-17` | No enforced maximum withdrawal or daily payout limit | MEDIUM | **FIXED** | Enforced `MAX_SELL_USDT`, `MAX_WITHDRAW_USDT`, `MAX_USER_DAILY_WITHDRAW_USDT`, and `MAX_HOT_WALLET_DAILY_USDT` on both backend and UI. |
+| `BN-18` | Production secret configuration not enforced at startup | MEDIUM | **FIXED** | Added Railway detection (`RAILWAY_ENVIRONMENT` / `RAILWAY_PROJECT_ID`) to `IS_PROD` and enforced fail-fast startup exit if `APP_SECRET`, `ADMIN_KEY`, `SEAL_SIGNATURES`, or `OTP_TRANSPORT=telegram` are missing in production; added `PRAGMA synchronous = FULL` and `busy_timeout = 5000`. |
+| `BN-19` | Registered account enumeration | LOW | **FIXED** | `/api/v2/auth/otp/request` now returns uniform `200 { status: "sent" }` responses with timing jitter for both registered and unregistered numbers. |
+| `BN-20` | Publicly discoverable default admin route | LOW | **FIXED** | Removed static default admin path fallback in production (generates an unpredictable random route if `ADMIN_PATH` is unset) and never prints the secret admin path in production logs. |
+| `CVE` | Transitive `ws` DoS vulnerability (`GHSA-37g9-w4hg-h9qr`) | HIGH | **FIXED** | Overrode `ws` to `8.23.2` in `package.json`; `npm audit --omit=dev` reports **0 vulnerabilities**. |

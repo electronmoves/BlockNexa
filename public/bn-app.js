@@ -50,7 +50,7 @@
   }
   // BlockNexa popup: glass card, glowing animated edge, hexagon orb with a drawn icon. Resolves true / false.
   // tone: '' (green-blue, default) | 'danger' (red) | 'info' (blue)
-  function ask({ title, rows = [], note = '', ok = 'Confirm', cancel = 'Cancel', danger = false, tone = '', icon: ic = '' }) {
+  function ask({ title, rows = [], note = '', ok = 'Confirm', cancel = 'Cancel', danger = false, tone = '', icon: ic = '', secret = null }) {
     return new Promise(resolve => {
       const m = $('#modal'), prev = document.activeElement, t = danger ? 'danger' : tone;
       m.innerHTML = `<div class="mcard ${t}" role="dialog" aria-modal="true" aria-labelledby="mtitle">${LOCKS}
@@ -58,13 +58,24 @@
         <h3 id="mtitle">${esc(title)}</h3>
         ${rows.length ? `<div class="kv">${rows.map(r => `<div><span>${esc(r[0])}</span><b>${esc(r[1])}</b></div>`).join('')}</div>` : ''}
         ${note ? `<p class="mnote">${esc(note)}</p>` : ''}
+        ${secret ? `<label class="field" style="margin-top:12px"><input id="mpw" class="sm" type="password" autocomplete="current-password" placeholder="${esc(secret.placeholder || 'Enter your password')}" aria-label="${esc(secret.placeholder || 'Password')}"></label><p class="err" id="merr" role="alert" style="margin-top:6px"></p>` : ''}
         <div class="mbtns">${cancel ? `<button class="btn ghost" id="mno">${esc(cancel)}</button>` : ''}<button class="btn" id="myes">${esc(ok)}</button></div></div>`;
       m.classList.remove('out'); m.hidden = false;
       const key = e => { if (e.key === 'Escape') done(false); };
       const done = v => { document.removeEventListener('keydown', key); m.classList.add('out'); setTimeout(() => { m.hidden = true; m.classList.remove('out'); }, 170); if (prev && prev.focus) prev.focus(); resolve(v); };
       document.addEventListener('keydown', key);
-      if ($('#mno')) $('#mno').onclick = () => done(false); $('#myes').onclick = () => done(true); m.onclick = e => { if (e.target === m) done(false); };
-      $('#myes').focus();
+      if ($('#mno')) $('#mno').onclick = () => done(false);
+      $('#myes').onclick = () => {
+        if (secret) {
+          const val = ($('#mpw') ? $('#mpw').value : '');
+          if (!val) { if ($('#merr')) $('#merr').textContent = 'Enter your account password to confirm.'; if ($('#mpw')) $('#mpw').focus(); return; }
+          return done({ ok: true, secret: val });
+        }
+        done(true);
+      };
+      if (secret && $('#mpw')) $('#mpw').onkeydown = e => { if (e.key === 'Enter') $('#myes').click(); };
+      m.onclick = e => { if (e.target === m) done(false); };
+      (secret && $('#mpw') ? $('#mpw') : $('#myes')).focus();
     });
   }
   function copy(text, btn) {
@@ -264,7 +275,7 @@
   const BN = window.BN, { icon, esc, fmt, when, $, short, toast, ask, copy, tg } = BN.ui, api = () => BN.api, cfg = BN.cfg;
   const KIND = { buy: { label: 'Buy', ic: 'buy', tone: 'g' }, sell: { label: 'Sell', ic: 'sell', tone: 'b' }, withdraw: { label: 'Withdraw', ic: 'wd', tone: 'l' } };
   const ST = { success: ['ok', 'Success'], failed: ['fail', 'Failed'], pending: ['wait', 'Processing'] };
-  const UPI = /^[\w.\-]{2,}@[\w.\-]{2,}$/, ADDR = /^0x[a-fA-F0-9]{40}$/;
+  const UPI = /^[\w.\-]{2,50}@[a-zA-Z0-9.\-]{2,40}$/, ADDR = /^0x[a-fA-F0-9]{40}$/;
   const msg = e => e.message || 'Something went wrong. Please try again.';
   const sign = { buy: '+', sell: '−', withdraw: '−' };
 
@@ -809,20 +820,22 @@
         if (showOffPopup) setTimeout(() => buySellOffAlert(rt.buySellReason), 190);
         return;
       }
-      screen(root, 'Sell USDT', `<div class="card"><p class="mut">Sell at <b style="color:var(--success)">₹${+rt.sell}</b> per USDT. Available: <span id="sellAvail">${fmt(bal.usdt)}</span> USDT. Minimum ${rt.minSellUsdt} USDT.</p>
+      const maxSell = rt.maxSellUsdt || 5000;
+      screen(root, 'Sell USDT', `<div class="card"><p class="mut">Sell at <b style="color:var(--success)">₹${+rt.sell}</b> per USDT. Available: <span id="sellAvail">${fmt(bal.usdt)}</span> USDT (${rt.minSellUsdt}–${fmt(maxSell, 0)} USDT).</p>
         <label class="field"><input id="amt" type="number" inputmode="decimal" placeholder="Amount in USDT" aria-label="USDT amount"><button class="mini" id="max">Max</button></label>
-        <label class="field"><input id="upi" class="sm" placeholder="Your UPI ID (to receive INR)" autocomplete="off" spellcheck="false" aria-label="Your UPI ID"></label>
+        <label class="field"><input id="upi" class="sm" maxlength="90" placeholder="Your UPI ID (to receive INR)" autocomplete="off" spellcheck="false" aria-label="Your UPI ID"></label>
         <div class="kv"><div><span>You get</span><b id="get">₹0.00</b></div></div>
         <p class="err" id="err" role="alert"></p><button class="btn blue" id="go" style="background:var(--accent);color:#fff">Sell USDT</button></div>`);
       let reqId = makeReqId(), submitting = false;
       const amt = $('#amt', root), upd = () => { reqId = makeReqId(); $('#get', root).textContent = '₹' + fmt((+amt.value || 0) * rt.sell); };
       amt.oninput = upd; $('#upi', root).oninput = () => { reqId = makeReqId(); };
-      $('#max', root).onclick = () => { amt.value = Math.floor(bal.usdt * 1e6) / 1e6; upd(); };
+      $('#max', root).onclick = () => { amt.value = Math.floor(Math.min(bal.usdt, maxSell) * 1e6) / 1e6; upd(); };
       $('#go', root).onclick = async e => {
         if (submitting) return;
         if (rt.buySellEnabled === false) { renderSellForm(true); return; }
         const v = +amt.value, upi = $('#upi', root).value.trim(), err = $('#err', root); err.textContent = '';
-        if (!(v >= rt.minSellUsdt)) return err.textContent = `Minimum sale is ${rt.minSellUsdt} USDT.`;
+        if (!Number.isFinite(v) || v < rt.minSellUsdt) return err.textContent = `Minimum sale is ${rt.minSellUsdt} USDT.`;
+        if (v > maxSell) return err.textContent = `Maximum single sale is ${fmt(maxSell, 0)} USDT.`;
         if (v > bal.usdt) return err.textContent = `Insufficient balance. You have ${fmt(bal.usdt)} USDT.`;
         if (!UPI.test(upi)) return err.textContent = 'Enter a valid UPI ID, like name@bank.';
         submitting = true;
@@ -863,7 +876,9 @@
         if (showOffPopup) setTimeout(() => buySellOffAlert(rt.buySellReason), 190);
         return;
       }
-      screen(root, 'Withdraw USDT', `<div class="card"><p class="mut">Select your chain</p>
+      const maxWd = rt.maxWithdraw || 2000;
+      const curUser = BN.app.user();
+      screen(root, 'Withdraw USDT', `<div class="card"><p class="mut">Select your chain · Limits: ${rt.minWithdraw}–${fmt(maxWd, 0)} USDT</p>
         <div class="row" style="border-color:var(--primary);cursor:default"><span class="rico l">${icon('wd')}</span><div class="rmid"><b>BSC</b><small>BNB Smart Chain (BEP20)</small></div><span class="badge ok">Selected</span></div>
         <div class="kv"><div><span>Available</span><b id="wdAvail">${fmt(bal.usdt)} USDT</b></div></div>
         <label class="field"><input id="amt" type="number" inputmode="decimal" placeholder="Amount in USDT" aria-label="Amount"><button class="mini" id="max">Max</button></label>
@@ -873,21 +888,42 @@
       let reqId = makeReqId(), submitting = false;
       $('#amt', root).oninput = () => { reqId = makeReqId(); };
       $('#addr', root).oninput = () => { reqId = makeReqId(); };
-      $('#max', root).onclick = () => { $('#amt', root).value = Math.floor(bal.usdt * 1e6) / 1e6; reqId = makeReqId(); };
+      $('#max', root).onclick = () => { $('#amt', root).value = Math.floor(Math.min(bal.usdt, maxWd) * 1e6) / 1e6; reqId = makeReqId(); };
       $('#go', root).onclick = async e => {
         if (submitting) return;
         if (rt.buySellEnabled === false) { renderWdForm(true); return; }
         const v = +$('#amt', root).value, a = $('#addr', root).value.trim(), err = $('#err', root); err.textContent = '';
-        if (!(v > 0)) return err.textContent = 'Enter the amount you want to withdraw.';
+        if (!Number.isFinite(v) || !(v > 0)) return err.textContent = 'Enter the amount you want to withdraw.';
         if (v < rt.minWithdraw) return err.textContent = `Minimum withdrawal is ${rt.minWithdraw} USDT.`;
+        if (v > maxWd) return err.textContent = `Maximum single withdrawal is ${fmt(maxWd, 0)} USDT.`;
         if (v > bal.usdt) return err.textContent = `Insufficient balance. You have ${fmt(bal.usdt)} USDT.`;
         if (!ADDR.test(a)) return err.textContent = 'Enter a valid BSC (BEP20) address. It starts with 0x and has 42 characters.';
         submitting = true;
-        if (!await ask({ title: 'Confirm withdrawal', rows: [['Amount', v + ' USDT'], ['Network', 'BSC (BEP20)'], ['To address', a]], note: 'Check the address carefully. Crypto sent to a wrong address cannot be recovered.', ok: 'Withdraw' })) { submitting = false; return; }
+        const needPw = !!(curUser && curUser.hasPassword);
+        const ans = await ask({
+          title: 'Confirm withdrawal',
+          rows: [['Amount', v + ' USDT'], ['Network', 'BSC (BEP20)'], ['To address', a]],
+          note: 'Check the address carefully. Crypto sent to a wrong address cannot be recovered.',
+          secret: needPw ? { placeholder: 'Enter your account password to authorize' } : null,
+          ok: 'Withdraw'
+        });
+        if (!ans) { submitting = false; return; }
         if (rt.buySellEnabled === false) { submitting = false; renderWdForm(true); return; }
         e.target.disabled = true;
-        try { activeTradeSync = null; const o = await api().withdraw({ amount: v, address: a, reqId }); location.hash = '#/order/' + o.id; }
-        catch (x) { submitting = false; err.textContent = msg(x); e.target.disabled = false; }
+        try {
+          activeTradeSync = null;
+          const o = await api().withdraw({ amount: v, address: a, password: ans && ans.secret ? ans.secret : undefined, reqId });
+          location.hash = '#/order/' + o.id;
+        } catch (x) {
+          submitting = false; e.target.disabled = false;
+          if (x && x.status === 403 && /set an account password/i.test(x.message || '')) {
+            if (await ask({ title: 'Set a Password First', note: 'For withdrawal security, please set a password on your account before withdrawing.', ok: 'Set Password Now', cancel: 'Cancel', tone: 'info' })) {
+              location.hash = '#/password';
+              return;
+            }
+          }
+          err.textContent = msg(x);
+        }
       };
     };
     activeTradeSync = (newRt, notify = true) => {

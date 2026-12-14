@@ -1,4 +1,4 @@
-// BlockNexa admin panel. Talks to /api/admin/* with your admin key (kept only for this browser tab).
+// BlockNexa admin panel. Uses short-lived HttpOnly session cookies + per-session CSRF header (never stores ADMIN_KEY in sessionStorage/localStorage).
 (function () {
   const $ = (s, r = document) => r.querySelector(s);
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -6,20 +6,34 @@
   const day = t => new Date(t).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
   const clock = t => new Date(t).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
   const TYPE = { buy: 'Buy', sell: 'Sell', withdraw: 'Withdraw' }, STAT = { success: 'Success', failed: 'Failed', pending: 'Pending' };
-  let KEY = sessionStorage.getItem('bn_admin_key') || '', cur = null, view = { type: 'all', status: 'all' };
+  try { sessionStorage.removeItem('bn_admin_key'); } catch {}
+  let LOGGED_IN = false, CSRF = '', APPROVAL_MODE = 'admin_key', HIGH_VAL_USDT = 250;
+  let cur = null, view = { type: 'all', status: 'all' };
   let panelMode = '', openOrderId = '', adminEs = null;
+
+  const finSecretSpec = () => APPROVAL_MODE === 'totp'
+    ? { label: '6-digit Authenticator Code (2FA)', placeholder: '123456' }
+    : APPROVAL_MODE === 'approval_key'
+      ? { label: 'Financial Approval Key', placeholder: 'Enter separate financial approval key' }
+      : { label: 'Re-enter Admin Key to confirm', placeholder: 'Admin key' };
+  const needsStepUpForOrder = usdtAmt => APPROVAL_MODE !== 'admin_key' || Number(usdtAmt || 0) >= HIGH_VAL_USDT;
 
   const toast = (m, bad) => { const t = document.createElement('div'); t.className = 'toast' + (bad ? ' bad' : ''); t.textContent = m; document.body.appendChild(t); setTimeout(() => t.remove(), 2800); };
   async function api(path, o = {}) {
-    const r = await fetch('/api/admin' + path, { method: o.method || 'GET', cache: 'no-store', headers: { 'x-admin-key': KEY, ...(o.body ? { 'Content-Type': 'application/json' } : {}) }, body: o.body ? JSON.stringify(o.body) : undefined });
+    const method = o.method || 'GET';
+    const hdrs = {
+      ...(CSRF && method !== 'GET' ? { 'x-admin-csrf': CSRF } : {}),
+      ...(o.body ? { 'Content-Type': 'application/json' } : {})
+    };
+    const r = await fetch('/api/admin' + path, { method, cache: 'no-store', credentials: 'same-origin', headers: hdrs, body: o.body ? JSON.stringify(o.body) : undefined });
     if (o.raw && r.ok) return r;
     const d = await r.json().catch(() => ({}));
-    if (r.status === 401 || (r.status === 403 && !o.body)) lock();
+    if (r.status === 401 && path !== '/login' && path !== '/ping') lock(false);
     if (!r.ok) throw new Error(d.error || 'Request failed');
     return d;
   }
 
-  // Popup. Resolves null (cancelled) or { text, num }.
+  // Popup. Resolves null (cancelled) or { text, num, secret }.
   function ask(o) {
     return new Promise(resolve => {
       const m = $('#mdl'), c = $('#mcard');
@@ -42,9 +56,10 @@
       $('#mno').onclick = () => done(null);
       $('#myes').onclick = () => {
         const text = o.text ? $('#mf').value.trim() : '', num = o.num ? $('#mn').value : '', secret = o.secret ? $('#ms').value.trim() : '';
-        if (o.text && o.text.required && text.length < 3) return $('#merr').textContent = 'Write a short reason (at least 3 characters).';
+        const minLen = (o.text && o.text.minLen) || 3;
+        if (o.text && o.text.required && text.length < minLen) return $('#merr').textContent = o.text.errMsg || `Enter at least ${minLen} characters.`;
         if (o.num && (num === '' || !(+num >= 0))) return $('#merr').textContent = 'Enter a valid number.';
-        if (o.secret && !secret) return $('#merr').textContent = 'Enter your admin key to confirm.';
+        if (o.secret && !secret) return $('#merr').textContent = 'Enter your authorization code/key to confirm.';
         done({ text, num, secret });
       };
       (o.num ? $('#mn') : o.text ? $('#mf') : o.secret ? $('#ms') : $('#myes')).focus();
@@ -69,6 +84,8 @@
     try {
       const s = await api('/settings');
       paintTradeBtn(s.buySellEnabled);
+      if (s.approvalMode) APPROVAL_MODE = s.approvalMode;
+      if (s.highValuePayoutUsdt) HIGH_VAL_USDT = s.highValuePayoutUsdt;
       if (Array.isArray(s.upis)) activeUpis = s.upis;
       const setBadge = (id, n) => { const el = $(id); if (el) el.textContent = n > 0 ? String(n) : ''; };
       setBadge('#bPending', s.pendingCount || 0);
@@ -88,22 +105,22 @@
         : '<p>All users will be blocked from <b>Buy</b>, <b>Sell</b>, and <b>Withdrawals</b>. <b>Deposits</b> will still work.</p>',
       chips: next ? null : ['Back in 15 minutes', 'Back in 30 minutes', 'Back in 50 minutes', 'Under maintenance'],
       text: next ? null : { placeholder: 'Reason shown to users (e.g. Buy & Sell will be on after 50 minutes)' },
-      secret: { label: 'Enter admin key to confirm', placeholder: 'Admin key' },
+      secret: finSecretSpec(),
       ok: next ? 'Yes, turn ON' : 'Yes, turn OFF',
       danger: !next
     });
     if (!r) return;
-    try { const s = await api('/settings/buy-sell', { method: 'POST', body: { enabled: next, reason: r.text, adminKey: r.secret } }); paintTradeBtn(s.buySellEnabled); toast(s.buySellEnabled ? 'Buy, Sell & Withdrawals turned ON' : 'Buy, Sell & Withdrawals turned OFF (deposits still work)'); }
+    try { const s = await api('/settings/buy-sell', { method: 'POST', body: { enabled: next, reason: r.text, approvalSecret: r.secret } }); paintTradeBtn(s.buySellEnabled); toast(s.buySellEnabled ? 'Buy, Sell & Withdrawals turned ON' : 'Buy, Sell & Withdrawals turned OFF (deposits still work)'); }
     catch (e) { toast(e.message, true); }
   }
   let adminReconn = null;
   function stopAdminStream() { clearTimeout(adminReconn); adminReconn = null; if (adminEs) { try { adminEs.close(); } catch {} adminEs = null; } }
   async function startAdminStream() {
     stopAdminStream();
-    if (!KEY || typeof EventSource === 'undefined') return;
+    if (!LOGGED_IN || typeof EventSource === 'undefined') return;
     try {
       const { ticket } = await api('/events-ticket', { method: 'POST', body: {} });
-      if (!KEY || !ticket) return;
+      if (!LOGGED_IN || !ticket) return;
       adminEs = new EventSource('/api/admin/events?ticket=' + encodeURIComponent(ticket));
       adminEs.onmessage = e => {
         try {
@@ -119,14 +136,27 @@
           }
         } catch {}
       };
-      adminEs.onerror = () => { stopAdminStream(); if (KEY) adminReconn = setTimeout(startAdminStream, 4000); };
+      adminEs.onerror = () => { stopAdminStream(); if (LOGGED_IN) adminReconn = setTimeout(startAdminStream, 4000); };
     } catch {}
   }
-  function lock() { stopAdminStream(); KEY = ''; sessionStorage.removeItem('bn_admin_key'); $('#panel').hidden = true; $('#login').hidden = false; }
+  function lock(callLogout = true) {
+    stopAdminStream();
+    if (callLogout && LOGGED_IN) api('/logout', { method: 'POST', body: {} }).catch(() => {});
+    LOGGED_IN = false; CSRF = '';
+    try { sessionStorage.removeItem('bn_admin_key'); } catch {}
+    $('#panel').hidden = true; $('#login').hidden = false;
+  }
   async function enter() {
-    KEY = $('#key').value.trim(); $('#lerr').textContent = '';
-    try { await api('/ping'); sessionStorage.setItem('bn_admin_key', KEY); $('#login').hidden = true; $('#panel').hidden = false; $('#key').value = ''; if (window.innerWidth > 760) $('#q').focus(); startAdminStream(); loadSettings(); pending(); }
-    catch (e) { KEY = ''; $('#lerr').textContent = e.message; }
+    const rawKey = $('#key').value.trim(); $('#lerr').textContent = '';
+    if (!rawKey) { $('#lerr').textContent = 'Enter your admin key.'; return; }
+    try {
+      const d = await api('/login', { method: 'POST', body: { key: rawKey } });
+      $('#key').value = '';
+      LOGGED_IN = true; CSRF = d.csrfToken || ''; if (d.approvalMode) APPROVAL_MODE = d.approvalMode;
+      $('#login').hidden = true; $('#panel').hidden = false;
+      if (window.innerWidth > 760) $('#q').focus();
+      startAdminStream(); loadSettings(); pending();
+    } catch (e) { $('#lerr').textContent = e.message; }
   }
 
   // ---------- search ----------
@@ -207,7 +237,7 @@
     const curMins = order.timerEndsAt ? Math.max(1, Math.ceil((order.timerEndsAt - Date.now()) / 60000)) : 10;
     const r = await ask({
       title: order.grabbedAt ? `Update QR Time for #${order.id}` : `✋ Grab CashQR Order #${order.id}`,
-      html: `<p>Amount: <b>₹${f2(order.inr)}</b> (${f2(order.usdt)} USDT) · User: <b>${esc(order.user.uid)}</b></p><p class="mut">Grabbing immediately transforms the user’s screen to <b>“Operator Grabbed Your Order · Preparing QR”</b> with a live arrival countdown (and zero auto-fail limit).</p>`,
+      html: `<p>Amount: <b>₹${f2(order.inr)}</b> (${f2(order.usdt)} USDT) · User: <b>${esc(order.user.uid)}</b></p><p class="mut">Grabbing immediately switches the user’s screen live to <b>“Preparing Your CashQR!”</b> with your arrival countdown.</p>`,
       num: { label: 'Estimated time to get ATM QR (minutes)', value: curMins, preview: v => v >= 1 && v <= 1440 ? `User screen shows live countdown: <b>${Math.round(v)}:00</b>` : '<span class="why">Enter 1 to 1440 minutes</span>' },
       chips: ['5 min', '10 min', '15 min', '20 min', '30 min'],
       ok: order.grabbedAt ? 'Update QR Time' : '✋ Grab Order Now'
@@ -237,7 +267,7 @@
       : o.hasQr ? '<span style="color:#FBBF24">1-min QR window ended — send fresh QR anytime</span>'
       : (o.grabbedAt || o.timerEndsAt) ? `<span style="color:#7DD3FC" ${o.timerEndsAt ? `data-cqr-t="${o.timerEndsAt}"` : ''}>✋ Grabbed · QR ETA ${o.timerEndsAt ? fmtRem(o.timerEndsAt) : 'in progress'}</span>`
       : '<span style="color:#FBBF24">Waiting in queue (click Grab Order)</span>';
-    const showQrAssign = o.kind === 'buy' && (o.status === 'pending' || (isCqr && o.status !== 'success'));
+    const showQrAssign = o.kind === 'buy' && isCqr && o.status === 'pending';
     const showAutoWd = o.kind === 'withdraw' && o.status === 'pending';
     const showSellBox = o.kind === 'sell' && o.status === 'pending';
     const showBuyTamper = o.kind === 'buy' && o.tamper;
@@ -273,7 +303,7 @@
         </div>
         <div class="cqr-acts">
           <button class="btn ghost" id="cpSellUpi">Copy UPI (${esc(o.upi)})</button>
-          <button class="btn" id="sellQuickOk" ${o.tamper ? 'disabled' : ''}>✓ Paid ₹${f2(o.inr)} · Mark Success</button>
+          <button class="btn" id="sellQuickOk" ${!o.sealOk ? 'disabled' : ''}>✓ Paid ₹${f2(o.inr)} · Mark Success</button>
         </div>
       </div>` : ''}
       ${showAutoWd ? `<div class="cqr-box" style="border-color:${o.sealOk ? 'var(--primary)' : o.missingKeys ? 'var(--accent)' : 'var(--error)'}">
@@ -301,20 +331,40 @@
           <button class="btn ghost" id="ordPasteQr">Paste QR Text</button>
         </div>
       </div>` : ''}
-      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">${o.status === 'pending' ? `<button class="btn ghost" id="setTimer">${o.timerEndsAt ? 'Edit timer' : 'Set timer'}</button>` : ''}${can('success') ? `<button class="btn" id="ok" ${o.tamper ? 'disabled' : ''}>Mark success</button>` : ''}${can('failed') ? '<button class="btn danger" id="bad">Mark failed</button>' : ''}</div>
+      <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap">${o.status === 'pending' ? `<button class="btn ghost" id="setTimer">${o.timerEndsAt ? 'Edit timer' : 'Set timer'}</button>` : ''}${can('success') ? `<button class="btn" id="ok" ${(!o.sealOk || (o.kind === 'withdraw' && (o.payoutState === 'locked' || o.payoutState === 'broadcasted' || o.payoutState === 'confirmed'))) ? 'disabled' : ''}>Mark success</button>` : ''}${can('failed') ? `<button class="btn danger" id="bad" ${(o.kind === 'withdraw' && (o.payoutState === 'locked' || o.payoutState === 'broadcasted' || o.payoutState === 'confirmed')) ? 'disabled' : ''}>Mark failed</button>` : ''}</div>
       ${o.kind !== 'buy' && o.status !== 'pending' ? '<p class="mut" style="margin-top:12px">Finished sells and withdrawals are locked. Use Edit balance on the user to correct anything.</p>' : ''}</div></div>`;
     bind(o);
   }
   async function changeStatus(o, to, afterFn) {
-    let body = { status: to };
+    let body = { status: to, expectedUsdt: o.usdt, ...(o.inr ? { expectedInr: o.inr } : {}) };
     if (to === 'success') {
+      const needUpiRef = o.kind === 'buy' && o.method !== 'cashqr' && !o.utr;
       const html = o.kind === 'buy'
         ? (o.method === 'cashqr'
           ? `<p>Confirm <b>₹${f2(o.inr)}</b> CashQR payment was received?</p><p class="mut">User <b>${esc(o.user.uid)}</b> will be credited <b>${f2(o.usdt)} USDT</b> immediately.</p>`
-          : `<p>Did <b>₹${f2(o.inr)}</b> arrive on UPI <b>${esc(o.upi || '—')}</b>${o.utr ? ' with UTR <b>' + esc(o.utr) + '</b>' : ' (the user gave no UTR)'}?</p><p class="mut">The user is credited ${f2(o.usdt)} USDT and ₹${f2(o.inr)} is added to <b>${esc(o.upi || '—')}</b>'s Transaction log.</p>`)
-        : o.kind === 'sell' ? `<p>Confirm you paid <b>₹${f2(o.inr)}</b> to <b>${esc(o.upi)}</b>.</p>` : `<p>Confirm you sent <b>${f2(o.usdt)} USDT</b> to <b>${esc(o.address)}</b>. You can paste the transaction hash below (optional).</p>`;
-      const r = await ask({ title: 'Mark as success', html, text: o.kind === 'withdraw' ? { placeholder: '0x… transaction hash (optional)' } : null, ok: 'Yes, mark success' });
-      if (!r) return; if (r.text) body.txid = r.text;
+          : `<p>Did <b>₹${f2(o.inr)}</b> arrive on UPI <b>${esc(o.upi || '—')}</b>${o.utr ? ' with UTR <b>' + esc(o.utr) + '</b>' : ' (no user UTR submitted)'}?</p><p class="mut">The user is credited ${f2(o.usdt)} USDT and ₹${f2(o.inr)} is added to <b>${esc(o.upi || '—')}</b>'s Transaction log.</p>`)
+        : o.kind === 'sell'
+          ? `<p>Confirm you paid <b>₹${f2(o.inr)}</b> to <b>${esc(o.upi)}</b>.</p>`
+          : `<p>Confirm you sent <b>${f2(o.usdt)} USDT</b> to <b>${esc(o.address)}</b> on BSC. Paste the <b>0x… transaction hash</b> below — it will be verified live on BNB Smart Chain before settling.</p>`;
+      const textCfg = o.kind === 'withdraw'
+        ? { placeholder: '0x… BSC transaction hash (required — verified on-chain)', required: true, minLen: 66, errMsg: 'Paste the full 66-character 0x… BSC transaction hash.' }
+        : needUpiRef
+          ? { placeholder: 'Enter 12-digit bank UTR or verification note (6+ chars, required)', required: true, minLen: 6, errMsg: 'Enter the 12-digit bank UTR or a 6+ char bank verification note.' }
+          : null;
+      const r = await ask({
+        title: 'Mark as success',
+        html,
+        text: textCfg,
+        secret: needsStepUpForOrder(o.usdt) ? finSecretSpec() : null,
+        ok: 'Yes, mark success'
+      });
+      if (!r) return;
+      if (o.kind === 'withdraw' && r.text) body.txid = r.text;
+      if (needUpiRef && r.text) {
+        if (/^\d{12}$/.test(r.text)) body.utr = r.text;
+        else body.note = r.text;
+      }
+      if (r.secret) body.approvalSecret = r.secret;
     } else {
       const why = o.kind === 'buy' ? ['Payment not received', 'Wrong amount paid', 'Invalid UTR', 'Duplicate order'] : o.kind === 'sell' ? ['Invalid UPI ID', 'Payout failed', 'Please contact support'] : ['Invalid wallet address', 'Wrong network', 'Please contact support'];
       const r = await ask({ title: 'Mark as failed', html: `<p>The user sees this reason.${o.kind !== 'buy' ? ' The USDT returns to their balance.' : o.status === 'success' ? ' The credited USDT is taken back.' : ''}</p>`, chips: why, text: { placeholder: 'Reason shown to the user', required: true }, ok: 'Mark failed', danger: true });
@@ -327,11 +377,14 @@
   // ---------- user actions ----------
   async function editBalance() {
     const u = cur.user;
-    const r = await ask({ title: 'Edit balance', html: `<p>Current balance: <b>${f2(u.balance)} USDT</b>. This adds a correction entry to the user's history, nothing is deleted.</p>`,
+    const r = await ask({ title: 'Edit balance', html: `<p>Current balance: <b>${f2(u.balance)} USDT</b>. This adds a signed correction entry to the user's ledger.</p>`,
       num: { label: 'New balance (USDT)', value: u.balance, preview: v => (+v - u.balance === 0 ? 'No change' : `Change: <b style="color:var(--${v > u.balance ? 'success' : 'error'})">${v > u.balance ? '+' : ''}${f2(v - u.balance)} USDT</b>`) },
-      chips: ['Correction after a loss', 'Duplicate credit removed', 'Manual compensation', 'Testing balance'], text: { placeholder: 'Reason (required)', required: true }, ok: 'Save balance' });
+      chips: ['Correction after a loss', 'Duplicate credit removed', 'Manual compensation', 'Testing balance'],
+      text: { placeholder: 'Reason (required)', required: true },
+      secret: finSecretSpec(),
+      ok: 'Save balance' });
     if (!r) return;
-    try { await api(`/user/${u.uid}/balance`, { method: 'POST', body: { newBalance: +r.num, expected: u.balance, reason: r.text } }); toast('Balance updated'); openUser(u.uid); }
+    try { await api(`/user/${u.uid}/balance`, { method: 'POST', body: { newBalance: +r.num, expected: u.balance, reason: r.text, approvalSecret: r.secret } }); toast('Balance updated'); openUser(u.uid); }
     catch (e) { toast(e.message, true); }
   }
   async function suspend() {
@@ -347,9 +400,9 @@
   async function resetPassword() {
     const pw = ($('#newPw') ? $('#newPw').value : '').trim();
     if (pw.length < 8 || pw.length > 128) return toast('Enter a password with 8 to 128 characters.', true);
-    const r = await ask({ title: 'Change user password', html: `<p>Set a new password for <b>${esc(cur.user.uid)}</b>? Their active sessions will be logged out.</p>`, ok: 'Change password' });
+    const r = await ask({ title: 'Change user password', html: `<p>Set a new password for <b>${esc(cur.user.uid)}</b>? Their active sessions will be logged out.</p>`, secret: finSecretSpec(), ok: 'Change password' });
     if (!r) return;
-    try { await api(`/user/${cur.user.uid}/password`, { method: 'POST', body: { password: pw } }); toast('Password updated'); openUser(cur.user.uid); }
+    try { await api(`/user/${cur.user.uid}/password`, { method: 'POST', body: { password: pw, approvalSecret: r.secret } }); toast('Password updated'); openUser(cur.user.uid); }
     catch (e) { toast(e.message, true); }
   }
 
@@ -403,8 +456,17 @@
     } catch (e) { toast(e.message, true); }
   }
   async function backup() {
-    try { const r = await api('/backup', { raw: true }), a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob()); a.download = 'blocknexa-backup.db'; document.body.appendChild(a); a.click(); a.remove(); toast('Backup downloaded'); }
-    catch (e) { toast(e.message, true); }
+    const k = await ask({
+      title: 'Download full database backup?',
+      html: '<p>Downloads a complete snapshot of <b>blocknexa.db</b> (contains customer records, order history, and ledger seals). Store this file securely.</p>',
+      secret: finSecretSpec(),
+      ok: 'Download backup'
+    });
+    if (!k) return;
+    try {
+      const r = await api('/backup', { method: 'POST', body: { approvalSecret: k.secret }, raw: true });
+      const a = document.createElement('a'); a.href = URL.createObjectURL(await r.blob()); a.download = 'blocknexa-backup.db'; document.body.appendChild(a); a.click(); a.remove(); toast('Backup downloaded');
+    } catch (e) { toast(e.message, true); }
   }
 
   // ---------- wiring ----------
@@ -667,12 +729,12 @@
     const r = await ask({
       title: 'Clear all transaction logs?',
       html: '<p>Clears all UPI payment logs and resets every UPI card’s <b>Total collected</b> counter back to <b>₹0.00</b>.</p><p class="mut">User account balances and ledger history remain untouched.</p>',
-      secret: { label: 'Enter admin key to confirm', placeholder: 'Admin key' },
+      secret: finSecretSpec(),
       ok: 'Clear all logs',
       danger: true
     });
     if (!r) return;
-    try { await api('/upis/clear-logs', { method: 'POST', body: { adminKey: r.secret } }); toast('All transaction logs cleared'); after(); }
+    try { await api('/upis/clear-logs', { method: 'POST', body: { approvalSecret: r.secret } }); toast('All transaction logs cleared'); after(); }
     catch (err) { toast(err.message, true); }
   }
   function bindTxLog() {
@@ -683,12 +745,12 @@
       const r = await ask({
         title: 'Reset today’s collection',
         html: '<p>Resets every UPI card’s <b>Total collected</b> counter back to <b>₹0.00</b> for a fresh start.</p><p class="mut">No payment logs are deleted — all past orders remain visible in <b>See all logs</b>.</p>',
-        secret: { label: 'Enter admin key to confirm', placeholder: 'Admin key' },
+        secret: finSecretSpec(),
         ok: 'Reset to ₹0.00',
         danger: true
       });
       if (!r) return;
-      try { await api('/upis/reset', { method: 'POST', body: { adminKey: r.secret } }); toast('Collection counters reset to ₹0.00'); txLog(); }
+      try { await api('/upis/reset', { method: 'POST', body: { approvalSecret: r.secret } }); toast('Collection counters reset to ₹0.00'); txLog(); }
       catch (err) { toast(err.message, true); }
     };
     if ($('#upiAddForm', m)) $('#upiAddForm', m).onsubmit = async e => {
@@ -816,7 +878,7 @@
   const svgImgHtml = svg => `<img src="data:image/svg+xml;utf8,${encodeURIComponent(svg)}" alt="Clean QR preview">`;
   async function attachCleanQr(order, payload, afterFn) {
     try {
-      const p = await api('/cashqr/preview', { method: 'POST', body: { payload } });
+      const p = await api('/cashqr/preview', { method: 'POST', body: { payload, expectedInr: order.inr } });
       const ok = await ask({
         title: `Send clean QR to #${order.id}?`,
         html: `<p>Amount: <b>₹${f2(order.inr)}</b> · User: <b>${esc(order.user.uid)}</b></p><div class="cqr-prev">${svgImgHtml(p.svg)}</div><p class="mut">Once sent, this CashQR will stay active for <b>1 minute</b> on the user’s screen.</p>`,
@@ -859,7 +921,7 @@
       $('#merr', c).textContent = '';
       if (txt.length < 4) { $('#mQrPrevWrap', c).hidden = true; return; }
       try {
-        const p = await api('/cashqr/preview', { method: 'POST', body: { payload: txt } });
+        const p = await api('/cashqr/preview', { method: 'POST', body: { payload: txt, expectedInr: order.inr } });
         if (!$('#mQrPrev', c)) return;
         $('#mQrPrev', c).innerHTML = svgImgHtml(p.svg);
         $('#mQrPrevWrap', c).hidden = false;
@@ -924,7 +986,7 @@
           ${o.utr ? `<small>UTR: <b style="font-family:ui-monospace,Consolas,monospace;color:var(--text)">${esc(o.utr)}</b></small>` : ''}
           <div class="cqr-acts">
             ${!o.utr && !o.hasQr ? `<button class="btn ${isGrabbed ? 'ghost' : ''}" data-cqr-grab="${esc(o.id)}">${isGrabbed ? '⏱ Update QR ETA' : '✋ Grab Order & Set Time'}</button>` : ''}
-            ${o.hasQr ? `<button class="btn" data-cqr-ok="${esc(o.id)}" ${o.tamper ? 'disabled' : ''}>✓ Mark Success</button>` : ''}
+            ${o.hasQr ? `<button class="btn" data-cqr-ok="${esc(o.id)}" ${!o.sealOk ? 'disabled' : ''}>✓ Mark Success</button>` : ''}
             ${!o.utr ? `<button class="btn ${isGrabbed && !o.hasQr ? '' : 'ghost'}" data-cqr-assign="${esc(o.id)}">${o.hasQr ? 'Replace / Resend QR' : 'Assign QR'}</button><button class="btn ghost" data-cqr-scan="${esc(o.id)}">${o.hasQr ? 'Replace QR photo' : 'Scan / Upload ATM QR'}</button><button class="btn ghost" data-cqr-paste="${esc(o.id)}">Paste QR text</button>` : ''}
             <button class="btn ghost" data-cqr-open="${esc(o.id)}">Open Order</button>
           </div>
@@ -1017,6 +1079,7 @@
   async function approveAndSendPayout(order, afterFn) {
     if (!order || inFlightPayouts.has(order.id)) return;
     if (!order.sealOk) return toast(order.sealError || 'Integrity seal failed — cannot auto-send.', true);
+    const reqSec = needsStepUpForOrder(order.usdt);
     const ok = await ask({
       title: `Auto-Send ${f2(order.usdt)} USDT on BSC?`,
       html: `<div class="kv" style="margin:10px 0">
@@ -1024,8 +1087,9 @@
         <div><span>User</span><b>${esc(order.user.uid)}</b></div>
         <div><span>Amount</span><b style="color:var(--success)">${f2(order.usdt)} USDT (BEP20)</b></div>
         <div><span>To wallet</span><b class="mono">${esc(order.address)}</b></div>
-        <div><span>Security seal</span><b style="color:var(--success)">✓ Order + Ledger Verified</b></div>
-      </div><p class="mut">Your Hot Wallet will sign &amp; broadcast this BEP20 transfer, wait for BSC confirmation (~3–5s), fill in the transaction hash automatically, and mark this withdrawal <b>Success</b>.</p>`,
+        <div><span>Security seal</span><b style="color:var(--success)">✓ Order + Ledger + Checkpoint Verified</b></div>
+      </div><p class="mut">Your Hot Wallet will sign &amp; broadcast this BEP20 transfer, wait for BSC block finality, fill in the transaction hash automatically, and mark this withdrawal <b>Success</b>.</p>`,
+      secret: reqSec ? finSecretSpec() : null,
       ok: `Send ${f2(order.usdt)} USDT Now`
     });
     if (!ok) return;
@@ -1034,7 +1098,7 @@
     try {
       const res = await api(`/payouts/${encodeURIComponent(order.id)}/send`, {
         method: 'POST',
-        body: { expectedUsdt: order.usdt, expectedAddress: order.address },
+        body: { expectedUsdt: order.usdt, expectedAddress: order.address, ...(ok.secret ? { approvalSecret: ok.secret } : {}) },
       });
       toast(`✓ Sent ${f2(order.usdt)} USDT! Tx: ${String(res.txHash || '').slice(0, 14)}…`);
       loadSettings();
@@ -1171,13 +1235,13 @@
           html: next
             ? '<p>Re-enables 1-click BSC Hot Wallet payouts from the Admin Panel.</p>'
             : '<p>Locks the Hot Wallet so no automatic BSC transfers can be sent until you turn it back ON with your admin key.</p>',
-          secret: { label: 'Enter admin key to confirm', placeholder: 'Admin key' },
+          secret: finSecretSpec(),
           ok: next ? 'Turn Payouts ON' : 'Lock Payouts OFF',
           danger: !next
         });
         if (!r) return;
         try {
-          const res = await api('/payouts/toggle', { method: 'POST', body: { enabled: next, adminKey: r.secret } });
+          const res = await api('/payouts/toggle', { method: 'POST', body: { enabled: next, approvalSecret: r.secret } });
           toast(res.enabled ? 'Hot Wallet Payouts turned ON' : 'Hot Wallet Payouts locked OFF');
           payoutsPanel(false);
         } catch (e) { toast(e.message, true); }
@@ -1210,8 +1274,11 @@
     else if (sec === 'backup') backup();
   }
   $('#nTrade').onclick = toggleTrade;
-  $('#nLock').onclick = lock;
+  $('#nLock').onclick = () => lock(true);
   document.querySelectorAll('.ntab[data-sec]').forEach(b => b.onclick = () => goSection(b.dataset.sec));
   document.querySelectorAll('.md-btn[data-dock]').forEach(b => b.onclick = () => { goSection(b.dataset.dock); window.scrollTo(0, 0); });
-  if (KEY) api('/ping').then(() => { $('#login').hidden = true; $('#panel').hidden = false; startAdminStream(); loadSettings(); pending(); }).catch(() => {});
+  api('/ping').then(d => {
+    LOGGED_IN = true; CSRF = d.csrfToken || ''; if (d.approvalMode) APPROVAL_MODE = d.approvalMode;
+    $('#login').hidden = true; $('#panel').hidden = false; startAdminStream(); loadSettings(); pending();
+  }).catch(() => {});
 })();

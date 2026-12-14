@@ -1,6 +1,7 @@
-// BSC (BEP-20) Hot Wallet Payout Engine for BlockNexa
+// BSC (BEP-20) Hot Wallet Payout & On-Chain Settlement Verification Engine for BlockNexa
 // Handles key normalization, live USDT/BNB balances, recipient safety checks,
-// serialized nonce mutex, pre-broadcast txHash persistence, and on-chain Transfer log verification.
+// serialized nonce mutex, durable pre-broadcast rawTx + txHash persistence,
+// multi-block finality threshold, deterministic mempool rebroadcast, and manual txid verification.
 const { ethers } = require('ethers');
 
 const DEFAULT_RPC = 'https://bsc-dataseed.binance.org/';
@@ -31,6 +32,8 @@ function normalizePrivateKey(raw) {
 function createBscPayout(opts = {}) {
   const rpcUrl = String(opts.rpcUrl || process.env.BSC_RPC_URL || DEFAULT_RPC).trim();
   const chainId = Number(opts.chainId || process.env.BSC_CHAIN_ID || 56);
+  const rawConf = Number(opts.confirmations !== undefined ? opts.confirmations : (process.env.BSC_CONFIRMATIONS || 3));
+  const confirmations = Number.isInteger(rawConf) && rawConf >= 1 && rawConf <= 30 ? rawConf : 3;
   const usdtAddress = ethers.getAddress(String(opts.usdtContract || process.env.BSC_USDT_CONTRACT || DEFAULT_USDT).trim());
   const explorer = String(opts.explorer || process.env.BSCSCAN_URL || 'https://bscscan.com').replace(/\/+$/, '');
   const normKey = normalizePrivateKey(opts.privateKey !== undefined ? opts.privateKey : process.env.HOT_WALLET_PRIVATE_KEY);
@@ -42,19 +45,25 @@ function createBscPayout(opts = {}) {
   const configured = normKey !== '' && normKey !== 'INVALID';
   const keyInvalid = normKey === 'INVALID';
 
-  function ensureClient() {
-    if (!configured) throw new PreflightError(keyInvalid ? 'HOT_WALLET_PRIVATE_KEY in .env is invalid (must be 64 hex characters).' : 'Hot wallet is not configured yet. Add HOT_WALLET_PRIVATE_KEY in .env.');
+  function ensureReadClient() {
     if (!provider) {
       provider = new ethers.JsonRpcProvider(rpcUrl, chainId, { staticNetwork: true });
-      wallet = new ethers.Wallet(normKey, provider);
       token = new ethers.Contract(usdtAddress, ERC20_ABI, provider);
+      if (configured) wallet = new ethers.Wallet(normKey, provider);
     }
+    return { provider, token };
+  }
+
+  function ensureClient() {
+    if (!configured) throw new PreflightError(keyInvalid ? 'HOT_WALLET_PRIVATE_KEY in .env is invalid (must be 64 hex characters).' : 'Hot wallet is not configured yet. Add HOT_WALLET_PRIVATE_KEY in .env.');
+    ensureReadClient();
+    if (!wallet) wallet = new ethers.Wallet(normKey, provider);
     return { provider, wallet, token };
   }
 
   async function getDecimals() {
     if (cachedDecimals !== null) return cachedDecimals;
-    const { token: t } = ensureClient();
+    const { token: t } = ensureReadClient();
     const d = Number(await t.decimals());
     if (!Number.isInteger(d) || d < 6 || d > 24) throw new PreflightError('Unexpected USDT token decimals on RPC.');
     cachedDecimals = d;
@@ -74,6 +83,7 @@ function createBscPayout(opts = {}) {
         usdt: 0,
         bnb: 0,
         chainId,
+        confirmations,
         usdtContract: usdtAddress,
         explorer,
       };
@@ -90,6 +100,7 @@ function createBscPayout(opts = {}) {
         bnb: Number(ethers.formatEther(rawBnb)),
         lowGas: rawBnb < ethers.parseEther('0.0005'),
         chainId,
+        confirmations,
         usdtContract: usdtAddress,
         explorer,
       };
@@ -104,6 +115,7 @@ function createBscPayout(opts = {}) {
         bnb: null,
         rpcError: 'Could not reach BSC RPC (' + (e.shortMessage || e.message || 'network error') + ')',
         chainId,
+        confirmations,
         usdtContract: usdtAddress,
         explorer,
       };
@@ -135,6 +147,18 @@ function createBscPayout(opts = {}) {
     const run = queue.then(fn, fn);
     queue = run.catch(() => {});
     return run;
+  }
+
+  function hasMatchingTransfer(receipt, fromLower, toLower, amountUnits) {
+    return (receipt.logs || []).some(log => {
+      if (String(log.address || '').toLowerCase() !== usdtAddress.toLowerCase()) return false;
+      try {
+        const parsed = ERC20_IFACE.parseLog(log);
+        if (!parsed || parsed.name !== 'Transfer') return false;
+        if (fromLower && parsed.args.from.toLowerCase() !== fromLower) return false;
+        return parsed.args.to.toLowerCase() === toLower && BigInt(parsed.args.value) === amountUnits;
+      } catch { return false; }
+    });
   }
 
   async function sendUsdt({ to, usdtMicro, depositAddress, onSigned }) {
@@ -204,8 +228,8 @@ function createBscPayout(opts = {}) {
       const rawTx = await w.signTransaction(txReq);
       const txHash = ethers.keccak256(rawTx);
 
-      // Persist txHash BEFORE broadcasting so a crash/restart can NEVER double-send!
-      if (typeof onSigned === 'function') await onSigned(txHash);
+      // Persist BOTH txHash and rawTx BEFORE broadcasting so a crash/restart can recover or rebroadcast without ever double-sending!
+      if (typeof onSigned === 'function') await onSigned(txHash, rawTx);
 
       try {
         await p.broadcastTransaction(rawTx);
@@ -217,9 +241,9 @@ function createBscPayout(opts = {}) {
       }
 
       statusCache = { at: 0, data: null };
-      const receipt = await p.waitForTransaction(txHash, 1, 90000);
+      const receipt = await p.waitForTransaction(txHash, confirmations, 95000);
       if (!receipt) {
-        const err = new Error('Transaction broadcasted (' + txHash + ') and waiting for BSC block confirmation.');
+        const err = new Error(`Transaction broadcasted (${txHash}) and waiting for ${confirmations} BSC block confirmations.`);
         err.txHash = txHash;
         err.pendingOnChain = true;
         throw err;
@@ -230,58 +254,67 @@ function createBscPayout(opts = {}) {
         throw err;
       }
 
-      // Verify on-chain Transfer(from, to, value) event log
-      const matchedTransfer = receipt.logs.some(log => {
-        if (String(log.address || '').toLowerCase() !== usdtAddress.toLowerCase()) return false;
-        try {
-          const parsed = ERC20_IFACE.parseLog(log);
-          return parsed && parsed.name === 'Transfer' &&
-            parsed.args.from.toLowerCase() === w.address.toLowerCase() &&
-            parsed.args.to.toLowerCase() === checksumTo.toLowerCase() &&
-            BigInt(parsed.args.value) === amountUnits;
-        } catch { return false; }
-      });
-      if (!matchedTransfer) {
+      if (!hasMatchingTransfer(receipt, w.address.toLowerCase(), checksumTo.toLowerCase(), amountUnits)) {
         const err = new Error('Transaction mined (' + txHash + '), but expected USDT Transfer log was not found. Inspect on BscScan.');
         err.txHash = txHash;
         err.pendingOnChain = true;
         throw err;
       }
 
-      return { txHash, blockNumber: receipt.blockNumber };
+      return { txHash, blockNumber: receipt.blockNumber, confirmations };
     });
   }
 
-  async function verifyTxOnChain({ txHash, to, usdtMicro }) {
-    if (!configured || !txHash) return { state: 'unknown' };
+  async function verifyTxOnChain({ txHash, to, usdtMicro, rawTx = null, requireHotWalletSender = true }) {
+    if (!txHash || !/^0x[0-9a-fA-F]{64}$/.test(String(txHash))) return { state: 'invalid_hash' };
+    if (requireHotWalletSender && !configured) return { state: 'unknown' };
     try {
-      const { provider: p, wallet: w } = ensureClient();
+      const { provider: p } = ensureReadClient();
+      const expectedFrom = requireHotWalletSender ? ensureClient().wallet.address.toLowerCase() : null;
       const dec = await getDecimals();
       const amountUnits = microToUnits(usdtMicro, dec);
       const receipt = await p.getTransactionReceipt(txHash);
       if (!receipt) {
         const tx = await p.getTransaction(txHash);
-        return { state: tx ? 'pending' : 'missing' };
+        if (tx) return { state: 'pending' };
+        if (rawTx && expectedFrom) {
+          try {
+            const parsed = ethers.Transaction.from(rawTx);
+            if (parsed.from && parsed.from.toLowerCase() === expectedFrom && ethers.keccak256(rawTx).toLowerCase() === txHash.toLowerCase()) {
+              const latestNonce = await p.getTransactionCount(parsed.from, 'latest');
+              if (latestNonce > parsed.nonce) {
+                return { state: 'nonce_used' }; // nonce already spent by a different tx -> rawTx can never execute
+              }
+              await p.broadcastTransaction(rawTx).catch(e => {
+                const m = String(e.message || '').toLowerCase();
+                if (!m.includes('already known') && !m.includes('known transaction')) throw e;
+              });
+              return { state: 'rebroadcasted' };
+            }
+          } catch {}
+        }
+        return { state: 'missing' };
       }
       if (receipt.status !== 1) return { state: 'reverted' };
+      const latestBlock = await p.getBlockNumber();
+      const confs = Math.max(0, Number(latestBlock) - Number(receipt.blockNumber) + 1);
+      if (confs < confirmations) {
+        return { state: 'confirming', confirmations: confs, required: confirmations, blockNumber: receipt.blockNumber };
+      }
       const checksumTo = ethers.getAddress(String(to).trim().toLowerCase());
-      const ok = receipt.logs.some(log => {
-        if (String(log.address || '').toLowerCase() !== usdtAddress.toLowerCase()) return false;
-        try {
-          const parsed = ERC20_IFACE.parseLog(log);
-          return parsed && parsed.name === 'Transfer' &&
-            parsed.args.from.toLowerCase() === w.address.toLowerCase() &&
-            parsed.args.to.toLowerCase() === checksumTo.toLowerCase() &&
-            BigInt(parsed.args.value) === amountUnits;
-        } catch { return false; }
-      });
-      return ok ? { state: 'confirmed', blockNumber: receipt.blockNumber } : { state: 'mismatch' };
-    } catch {
-      return { state: 'unknown' };
+      const ok = hasMatchingTransfer(receipt, expectedFrom, checksumTo.toLowerCase(), amountUnits);
+      return ok ? { state: 'confirmed', blockNumber: receipt.blockNumber, confirmations: confs } : { state: 'mismatch' };
+    } catch (e) {
+      return { state: 'unknown', error: e && (e.shortMessage || e.message) };
     }
   }
 
-  return { getStatus, validateAddressSync, sendUsdt, verifyTxOnChain, PreflightError };
+  // Independent on-chain verification for manual withdrawal settlements (BN-05): checks BSC-USD contract, recipient, exact USDT amount, status=1 & finality
+  async function verifyManualTxOnChain({ txHash, to, usdtMicro }) {
+    return verifyTxOnChain({ txHash, to, usdtMicro, rawTx: null, requireHotWalletSender: false });
+  }
+
+  return { getStatus, validateAddressSync, sendUsdt, verifyTxOnChain, verifyManualTxOnChain, confirmations, PreflightError };
 }
 
 module.exports = { createBscPayout, PreflightError };
