@@ -22,6 +22,7 @@ for (const file of [path.join(__dirname, '.env'), '/etc/secrets/.env']) {       
 }
 const express = require('express'), Database = require('better-sqlite3'), QRCode = require('qrcode');
 const { createBscPayout } = require('./bsc-payout');
+const { signingConfigError, createSigningContext } = require('./security/signing');
 const env = (k, d = '') => (process.env[k] === undefined || process.env[k] === '' ? d : process.env[k]);
 const num = (k, d) => { const v = Number(env(k, d)); return Number.isFinite(v) ? v : d; };
 const IS_PROD = process.env.NODE_ENV === 'production' || !!process.env.RENDER || !!process.env.RAILWAY_ENVIRONMENT || !!process.env.RAILWAY_PROJECT_ID;
@@ -53,6 +54,7 @@ const CFG = {
   ADMIN_PATH: env('ADMIN_PATH', IS_PROD ? '' : 'tsjsigjijgdigj77sf7sf4').trim().replace(/^\/+|\/+$/g, ''),
   ADMIN_IPS: env('ADMIN_IPS').split(',').map(s => s.trim()).filter(Boolean),
   APP_SECRET: env('APP_SECRET').trim() || (IS_PROD ? '' : crypto.randomBytes(32).toString('hex')),
+  APP_SECRET_V2: env('APP_SECRET_V2').trim(),
   SEAL_SIGNATURES: (env('SEAL_SIGNATURES') || env('SEAL_KEYS')).split(',').map(s => s.trim()).filter(s => s.length >= 8),
   SESSION_DAYS: Math.min(30, Math.max(1, num('SESSION_DAYS', 14))),                         // sliding renewal window (BN-13)
   MAX_SESSION_DAYS: Math.min(60, Math.max(1, num('MAX_SESSION_DAYS', 30))),                 // hard absolute session lifetime cap (BN-13)
@@ -62,7 +64,8 @@ CFG.MIN_BUY_INR = Math.ceil(CFG.MIN_BUY_USDT * CFG.BUY_RATE);
 // Enforce mandatory production secrets at startup (BN-18) so restarts can never silently generate ephemeral keys
 if (IS_PROD && process.env.ALLOW_INSECURE_DEV !== '1') {
   const missing = [];
-  if (!CFG.APP_SECRET || CFG.APP_SECRET.length < 32) missing.push('APP_SECRET (32+ chars)');
+  const signingError = signingConfigError(CFG.APP_SECRET, CFG.APP_SECRET_V2);
+  if (signingError) missing.push(signingError);
   if (!CFG.ADMIN_KEY || CFG.ADMIN_KEY.length < 12) missing.push('ADMIN_KEY (12+ chars)');
   if (!CFG.SEAL_SIGNATURES.length) missing.push('SEAL_SIGNATURES (comma-separated 8+ char keys)');
   if (CFG.OTP_TRANSPORT === 'console' && process.env.ALLOW_CONSOLE_OTP !== '1') missing.push('TELEGRAM_SESSION / OTP_TRANSPORT=telegram');
@@ -156,29 +159,14 @@ const P = new Map(); const S = sql => { let s = P.get(sql); if (!s) { s = db.pre
 const now = () => Date.now(), micro = x => Math.round(Number(x) * 1e6), usdt = m => m / 1e6, f2 = m => (m / 1e6).toFixed(2);
 const validUsdtInput = (v, minV, maxV) => Number.isFinite(v) && v >= minV && v <= maxV && Math.abs(v * 1e6 - Math.round(v * 1e6)) < 1e-4;
 const sha = x => crypto.createHash('sha256').update(String(x)).digest('hex');
-const hmac = x => crypto.createHmac('sha256', CFG.APP_SECRET).update(String(x)).digest('hex');
+const { hmac, signWithRing, findRingSlot, verifyWithRing } = createSigningContext(CFG.APP_SECRET, CFG.APP_SECRET_V2, CFG.SEAL_SIGNATURES);
 const same = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const ID_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const newOrderId = () => { for (;;) { const id = Array.from({ length: 6 }, () => ID_CHARS[crypto.randomInt(ID_CHARS.length)]).join(''); if (!S('SELECT 1 FROM orders WHERE public_id=?').get(id)) return id; } };
 const newUid = () => { for (;;) { const u = 'BN-' + crypto.randomInt(100000, 1000000); if (!S('SELECT 1 FROM users WHERE uid=?').get(u)) return u; } };
 const balance = userId => S('SELECT COALESCE(SUM(usdt_micro),0) b FROM ledger WHERE user_id=?').get(userId).b;
 const sealKeysConfigured = () => CFG.SEAL_SIGNATURES.length > 0;
-const signWithRing = payload => {
-  if (!sealKeysConfigured()) return null;
-  const k = CFG.SEAL_SIGNATURES[crypto.randomInt(CFG.SEAL_SIGNATURES.length)];
-  return crypto.createHmac('sha256', CFG.APP_SECRET + ':' + k).update(payload).digest('hex');
-};
-const findRingSlot = (payload, sig) => {
-  if (!sealKeysConfigured() || typeof sig !== 'string' || !/^[a-f0-9]{64}$/.test(sig)) return 0;
-  const sigBuf = Buffer.from(sig);
-  let slot = 0;
-  for (let i = 0; i < CFG.SEAL_SIGNATURES.length; i++) {
-    const cand = Buffer.from(crypto.createHmac('sha256', CFG.APP_SECRET + ':' + CFG.SEAL_SIGNATURES[i]).update(payload).digest('hex'));
-    if (cand.length === sigBuf.length && crypto.timingSafeEqual(cand, sigBuf)) slot = i + 1;
-  }
-  return slot;
-};
-const verifyWithRing = (payload, sig) => findRingSlot(payload, sig) > 0;
+
 
 const ledgerPayload = (prevSig, userId, orderId, type, amt, createdAt) =>
   `ledger-v2:${prevSig || 'GENESIS'}:${userId}:${orderId || 0}:${type}:${amt}:${createdAt}`;
@@ -1321,6 +1309,10 @@ const setStatus = db.transaction((pid, to, reason, txid, extra = {}) => {
     return { err: `Blocked: Withdrawal #${o.public_id} has an active or confirmed blockchain payout (${o.payout_state}${o.txid ? ': ' + o.txid : ''}). Refunds and manual overrides are prohibited while a blockchain transfer is in progress.`, code: 409 };
   }
   if (o.type !== 'buy' && o.status !== 'pending') return { err: 'Only pending sells and withdrawals can be updated. Use Edit balance for corrections.', code: 409 };
+  // Validate before any SQL mutation: returning an error does not roll back a transaction.
+  if (o.type === 'buy' && o.status === 'success' && to === 'failed' && balance(o.user_id) < o.usdt_micro) {
+    return { err: 'The user has already spent this USDT. Use Edit balance to correct it instead.', code: 409 };
+  }
   if (txid && S('SELECT 1 FROM orders WHERE LOWER(txid)=LOWER(?) AND id!=?').get(txid, o.id)) {
     return { err: 'This blockchain transaction hash is already linked to another order.', code: 409 };
   }
@@ -1339,7 +1331,6 @@ const setStatus = db.transaction((pid, to, reason, txid, extra = {}) => {
   if (o.type === 'buy') {
     if (to === 'success') addLedger(o.user_id, o.id, 'buy_credit', o.usdt_micro, null, 'admin');
     else if (o.status === 'success') {
-      if (balance(o.user_id) < o.usdt_micro) return { err: 'The user has already spent this USDT. Use Edit balance to correct it instead.', code: 409 };
       addLedger(o.user_id, o.id, 'buy_reversal', -o.usdt_micro, reason, 'admin');
     }
   } else if (to === 'failed') {
